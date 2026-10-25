@@ -25,6 +25,11 @@ download() {
     return 1
 }
 
+# macOS has no sha256sum, but it ships shasum
+sha256check() {
+    if command -v sha256sum > /dev/null; then sha256sum --check; else shasum -a 256 --check; fi
+}
+
 dir_name=boost_$(sed 's#\.#_#g' <<< $version)
 archive=${dir_name}.tar.bz2
 if [ ! -f "$archive" ]; then
@@ -34,11 +39,7 @@ else
   echo "Archive $archive already downloaded"
 fi
 
-if [[ "$(uname -s)" == "Darwin" ]]; then
-    echo "skipping checksum check on macos"
-else
-    echo "de5e6b0e4913395c6bdfa90537febd9028ea4c0735d2cdb0cd9b45d5f51264f5 $archive" | sha256sum --check || { rm -f "$archive"; echo "sha256sum of boost failed"; exit 1; }
-fi
+echo "de5e6b0e4913395c6bdfa90537febd9028ea4c0735d2cdb0cd9b45d5f51264f5  $archive" | sha256check || { echo "sha256sum of boost failed"; rm -f "$archive"; exit 1; }
 
 
 if [[ -d "$dir_name" || -d boost ]]; then

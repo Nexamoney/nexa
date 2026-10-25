@@ -25,6 +25,11 @@ download() {
     return 1
 }
 
+# macOS has no sha256sum, but it ships shasum
+sha256check() {
+    if command -v sha256sum > /dev/null; then sha256sum --check; else shasum -a 256 --check; fi
+}
+
 dir_name=sqlite-amalgamation-${version}
 archive=sqlite-amalgamation-${version}.zip
 if [ ! -f "$archive" ]; then
@@ -34,12 +39,7 @@ else
   echo "Archive $archive already downloaded"
 fi
 
-if [[ "$(uname -s)" == "Darwin" ]]; then
-    echo "skipping checksum check on macos"
-else
-  # openssl dgst -sha3-256 sqlite-amalgamation-3500400.zip
-    echo "$archiveSha256 $archive" | sha256sum --check || { rm -f "$archive"; echo "sha256sum of sqlite3 failed"; exit 1; }
-fi
+echo "$archiveSha256  $archive" | sha256check || { echo "sha256sum of sqlite3 failed"; rm -f "$archive"; exit 1; }
 
 echo "Extracting..."
 if [ ! -d "$dir_name" ]; then
