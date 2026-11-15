@@ -69,6 +69,80 @@ static bool CalculateMedianSize_OldCode(CBlockIndex *pindex,
     return false;
 }
 
+// CalculateMedianSize as it was with a sorted vector, kept as the reference for the current version
+static bool CalculateMedianSize_SortedVector(CBlockIndex *pindexNew,
+    uint64_t nBlockSize,
+    uint64_t nWindow,
+    std::vector<uint64_t> &vSizes,
+    std::deque<uint64_t> &vSizes_Unsorted,
+    CBlockIndex **pindexTip,
+    bool &fRunOnce,
+    uint64_t &nMedianSize)
+{
+    if (pindexNew && pindexNew->pprev != *pindexTip)
+    {
+        vSizes.clear();
+        vSizes_Unsorted.clear();
+
+        vSizes.insert(vSizes.begin(), nBlockSize);
+        vSizes_Unsorted.push_front(nBlockSize);
+
+        if (pindexNew->pprev)
+        {
+            CBlockIndex *pindex = pindexNew->pprev;
+            vSizes.resize(nWindow + 1);
+            for (uint64_t i = 1; i <= nWindow; i++)
+            {
+                vSizes[i] = pindex->GetBlockSize();
+                vSizes_Unsorted.push_front(pindex->GetBlockSize());
+
+                if (!pindex->pprev)
+                {
+                    vSizes.resize(i + 1);
+                    break;
+                }
+                pindex = pindex->pprev;
+            }
+        }
+        std::sort(vSizes.begin(), vSizes.end());
+    }
+    else
+    {
+        if (vSizes.size() < nWindow)
+        {
+            vSizes.push_back(nBlockSize);
+        }
+        else
+        {
+            if (fRunOnce)
+            {
+                std::sort(vSizes.begin(), vSizes.end());
+                fRunOnce = false;
+            }
+            InsertInSortedOrder(nBlockSize, vSizes);
+        }
+        vSizes_Unsorted.push_back(nBlockSize);
+    }
+
+    *pindexTip = pindexNew;
+
+    if (vSizes.size() == nWindow + 1)
+    {
+        try
+        {
+            nMedianSize = CalculateMedian(vSizes);
+        }
+        catch (...)
+        {
+        }
+        uint64_t nSizeToRemove = vSizes_Unsorted.front();
+        vSizes.erase(std::find(vSizes.begin(), vSizes.end(), nSizeToRemove));
+        vSizes_Unsorted.pop_front();
+        return true;
+    }
+    return false;
+}
+
 BOOST_FIXTURE_TEST_SUITE(miner_tests, TestingSetup)
 
 
@@ -1137,6 +1211,64 @@ BOOST_AUTO_TEST_CASE(AdaptiveBlockSize)
     }
 }
 
+
+BOOST_AUTO_TEST_CASE(AdaptiveBlockSizeMatchesSortedVector)
+{
+    // Drive CalculateMedianSize and the sorted vector version with the same calls: both ways AcceptBlockHeader
+    // calls it, forks, restarts, odd and even windows and many repeated sizes. Forks and restarts only happen
+    // once the window is full, so every rebuild sees a whole window.
+    for (uint64_t nWindow : {150, 151})
+    {
+        std::vector<std::unique_ptr<CBlockIndex> > blocks;
+        auto newBlock = [&blocks](CBlockIndex *pprev, uint64_t nSize)
+        {
+            blocks.emplace_back(new CBlockIndex());
+            CBlockIndex *pindex = blocks.back().get();
+            pindex->SetBlockHeader(std::make_shared<CBlockHeader>(CBlockHeader()));
+            pindex->SetBlockHeaderHeight(pprev ? pprev->height() + 1 : 0);
+            pindex->SetBlockHeaderSize(nSize);
+            pindex->SetBlockHeaderBits(1);
+            pindex->pprev = pprev;
+            return pindex;
+        };
+        auto randomSize = []() -> uint64_t
+        { return InsecureRandRange(8) ? 200 + InsecureRandRange(4) : 1000 + InsecureRandRange(1000000); };
+
+        std::vector<uint64_t> vSizes;
+        std::deque<uint64_t> vSizes_Unsorted;
+        bool fRunOnce = true;
+        CBlockIndex *pindexTip = nullptr;
+
+        std::vector<uint64_t> vSizesRef;
+        std::deque<uint64_t> vSizesRef_Unsorted;
+        bool fRunOnceRef = true;
+        CBlockIndex *pindexTipRef = nullptr;
+
+        std::vector<CBlockIndex *> chain = {newBlock(nullptr, randomSize())};
+        for (int n = 0; n < 5000; n++)
+        {
+            if (chain.size() > nWindow + 25)
+            {
+                if (InsecureRandRange(20) == 0)
+                    chain.resize(chain.size() - InsecureRandRange(20));
+                if (InsecureRandRange(200) == 0)
+                    pindexTip = pindexTipRef = nullptr;
+            }
+            CBlockIndex *pindex = newBlock(chain.back(), randomSize());
+            chain.push_back(pindex);
+            CBlockIndex *pindexArg = InsecureRandRange(2) ? pindex : pindex->pprev;
+
+            uint64_t nMedian = 0;
+            uint64_t nMedianRef = 0;
+            bool fMedian = CalculateMedianSize(
+                pindexArg, pindex->GetBlockSize(), nWindow, vSizes, vSizes_Unsorted, &pindexTip, fRunOnce, nMedian);
+            bool fMedianRef = CalculateMedianSize_SortedVector(pindexArg, pindex->GetBlockSize(), nWindow, vSizesRef,
+                vSizesRef_Unsorted, &pindexTipRef, fRunOnceRef, nMedianRef);
+            BOOST_CHECK_EQUAL(fMedian, fMedianRef);
+            BOOST_CHECK_EQUAL(nMedian, nMedianRef);
+        }
+    }
+}
 
 BOOST_AUTO_TEST_CASE(AncestorTests)
 {
