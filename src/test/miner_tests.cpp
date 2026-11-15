@@ -69,7 +69,7 @@ static bool CalculateMedianSize_OldCode(CBlockIndex *pindex,
     return false;
 }
 
-// CalculateMedianSize as it was with a sorted vector, kept as the reference for the current version
+// CalculateMedianSize as it was with a sorted vector, kept as the reference for the CMedianWindow version
 static bool CalculateMedianSize_SortedVector(CBlockIndex *pindexNew,
     uint64_t nBlockSize,
     uint64_t nWindow,
@@ -1144,9 +1144,7 @@ BOOST_AUTO_TEST_CASE(AdaptiveBlockSize)
 
     // Create a blockindex which has random block sizes and multiple forks and
     // then test the old code vs the new code in regards to median blocksize calculation.
-    std::vector<uint64_t> vSizes;
-    std::deque<uint64_t> vSizes_Unsorted;
-    bool fRunOnce = true;
+    CMedianWindow window;
     CBlockIndex *pindexTip = nullptr;
     uint64_t nWindow = 500;
     uint64_t nMultiplyer = 0;
@@ -1173,8 +1171,7 @@ BOOST_AUTO_TEST_CASE(AdaptiveBlockSize)
 
         uint64_t nMedian1 = 0;
         uint64_t nMedian2 = 0;
-        bool fMedian1 =
-            CalculateMedianSize(pindex, nBlockSize, nWindow, vSizes, vSizes_Unsorted, &pindexTip, fRunOnce, nMedian1);
+        bool fMedian1 = CalculateMedianSize(pindex, nBlockSize, nWindow, window, &pindexTip, nMedian1);
         bool fMedian2 = CalculateMedianSize_OldCode(pindex->pprev, nBlockSize, nWindow, nMedian2);
         BOOST_CHECK_EQUAL(fMedian1, fMedian2);
         BOOST_CHECK_EQUAL(nMedian1, nMedian2);
@@ -1196,8 +1193,8 @@ BOOST_AUTO_TEST_CASE(AdaptiveBlockSize)
 
             uint64_t nMedianFork1 = 0;
             uint64_t nMedianFork2 = 0;
-            bool fMedianFork1 = CalculateMedianSize(
-                pindexFork, nBlockSizeFork, nWindow, vSizes, vSizes_Unsorted, &pindexTip, fRunOnce, nMedianFork1);
+            bool fMedianFork1 =
+                CalculateMedianSize(pindexFork, nBlockSizeFork, nWindow, window, &pindexTip, nMedianFork1);
             bool fMedianFork2 = CalculateMedianSize_OldCode(pindexFork->pprev, nBlockSizeFork, nWindow, nMedianFork2);
             BOOST_CHECK_EQUAL(fMedianFork1, fMedianFork2);
             BOOST_CHECK_EQUAL(nMedianFork1, nMedianFork2);
@@ -1234,9 +1231,7 @@ BOOST_AUTO_TEST_CASE(AdaptiveBlockSizeMatchesSortedVector)
         auto randomSize = []() -> uint64_t
         { return InsecureRandRange(8) ? 200 + InsecureRandRange(4) : 1000 + InsecureRandRange(1000000); };
 
-        std::vector<uint64_t> vSizes;
-        std::deque<uint64_t> vSizes_Unsorted;
-        bool fRunOnce = true;
+        CMedianWindow window;
         CBlockIndex *pindexTip = nullptr;
 
         std::vector<uint64_t> vSizesRef;
@@ -1260,8 +1255,7 @@ BOOST_AUTO_TEST_CASE(AdaptiveBlockSizeMatchesSortedVector)
 
             uint64_t nMedian = 0;
             uint64_t nMedianRef = 0;
-            bool fMedian = CalculateMedianSize(
-                pindexArg, pindex->GetBlockSize(), nWindow, vSizes, vSizes_Unsorted, &pindexTip, fRunOnce, nMedian);
+            bool fMedian = CalculateMedianSize(pindexArg, pindex->GetBlockSize(), nWindow, window, &pindexTip, nMedian);
             bool fMedianRef = CalculateMedianSize_SortedVector(pindexArg, pindex->GetBlockSize(), nWindow, vSizesRef,
                 vSizesRef_Unsorted, &pindexTipRef, fRunOnceRef, nMedianRef);
             BOOST_CHECK_EQUAL(fMedian, fMedianRef);

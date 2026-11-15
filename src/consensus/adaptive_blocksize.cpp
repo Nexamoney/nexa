@@ -6,12 +6,8 @@
 #include "validation/forks.h"
 
 CCriticalSection cs_median;
-std::vector<uint64_t> vSizesShortWindow GUARDED_BY(cs_median);
-std::vector<uint64_t> vSizesLongWindow GUARDED_BY(cs_median);
-std::deque<uint64_t> vSizesShortWindow_Unsorted GUARDED_BY(cs_median);
-std::deque<uint64_t> vSizesLongWindow_Unsorted GUARDED_BY(cs_median);
-bool fRunOnceLongWindow GUARDED_BY(cs_median) = true;
-bool fRunOnceShortWindow GUARDED_BY(cs_median) = true;
+static CMedianWindow shortWindow GUARDED_BY(cs_median);
+static CMedianWindow longWindow GUARDED_BY(cs_median);
 static CBlockIndex *pindexTip_ShortWindow GUARDED_BY(cs_median) = nullptr;
 static CBlockIndex *pindexTip_LongWindow GUARDED_BY(cs_median) = nullptr;
 
@@ -58,13 +54,66 @@ void InsertInSortedOrder(uint64_t nBlockSize, std::vector<uint64_t> &vData)
 #endif
 }
 
+void CMedianWindow::Assign(std::deque<uint64_t> &&vSizesOldestFirst)
+{
+    fifo = std::move(vSizesOldestFirst);
+    std::vector<uint64_t> vSorted(fifo.begin(), fifo.end());
+    std::sort(vSorted.begin(), vSorted.end());
+    auto mid = vSorted.begin() + (vSorted.size() + 1) / 2;
+    lower = std::multiset<uint64_t>(vSorted.begin(), mid);
+    upper = std::multiset<uint64_t>(mid, vSorted.end());
+}
+
+void CMedianWindow::PushNewest(uint64_t nSize)
+{
+    fifo.push_back(nSize);
+    if (lower.empty() || nSize <= *lower.rbegin())
+        lower.insert(nSize);
+    else
+        upper.insert(nSize);
+    Rebalance();
+}
+
+void CMedianWindow::PopOldest()
+{
+    assert(!fifo.empty());
+    uint64_t nSize = fifo.front();
+    fifo.pop_front();
+    // Every element of upper is >= the largest of lower, so a size up to that largest one is in lower
+    if (nSize <= *lower.rbegin())
+        lower.erase(lower.find(nSize));
+    else
+        upper.erase(upper.find(nSize));
+    Rebalance();
+}
+
+uint64_t CMedianWindow::Median() const
+{
+    assert(fifo.size() % 2 == 1);
+    return *lower.rbegin();
+}
+
+void CMedianWindow::Rebalance()
+{
+    if (lower.size() > upper.size() + 1)
+    {
+        auto it = std::prev(lower.end());
+        upper.insert(*it);
+        lower.erase(it);
+    }
+    else if (upper.size() > lower.size())
+    {
+        auto it = upper.begin();
+        lower.insert(*it);
+        upper.erase(it);
+    }
+}
+
 bool CalculateMedianSize(CBlockIndex *pindexNew,
     uint64_t nBlockSize,
     uint64_t nWindow,
-    std::vector<uint64_t> &vSizes,
-    std::deque<uint64_t> &vSizes_Unsorted,
+    CMedianWindow &window,
     CBlockIndex **pindexTip,
-    bool &fRunOnce,
     uint64_t &nMedianSize)
 {
     LOCK(cs_median);
@@ -73,87 +122,34 @@ bool CalculateMedianSize(CBlockIndex *pindexNew,
     // chains so we need to rebuild the data for the entire window if it exists.
     if (pindexNew && pindexNew->pprev != *pindexTip)
     {
-        vSizes.clear();
-        vSizes_Unsorted.clear();
-
-        vSizes.insert(vSizes.begin(), nBlockSize);
-        vSizes_Unsorted.push_front(nBlockSize);
-
-        if (pindexNew->pprev)
+        std::deque<uint64_t> vSizes;
+        vSizes.push_front(nBlockSize);
+        CBlockIndex *pindex = pindexNew->pprev;
+        for (uint64_t i = 1; pindex && i <= nWindow; i++)
         {
-            CBlockIndex *pindex = pindexNew->pprev;
-            vSizes.resize(nWindow + 1);
-            for (uint64_t i = 1; i <= nWindow; i++)
-            {
-                vSizes[i] = pindex->GetBlockSize(); // Where we insert does not matter because we will sort below
-                vSizes_Unsorted.push_front(pindex->GetBlockSize());
-
-                if (!pindex->pprev)
-                {
-                    vSizes.resize(i + 1);
-                    break;
-                }
-                pindex = pindex->pprev;
-            }
+            vSizes.push_front(pindex->GetBlockSize());
+            pindex = pindex->pprev;
         }
-
-        // Once we rebuild the data then sort it just this once. Any
-        // more data that gets added will get added in sorted order.
-        std::sort(vSizes.begin(), vSizes.end());
+        window.Assign(std::move(vSizes));
     }
     else
     {
-        // We make the cutoff here at nWindow-1 rather than nWindow.
-        if (vSizes.size() < nWindow)
-        {
-            vSizes.push_back(nBlockSize);
-        }
-        else
-        {
-            // Just sort the first time calling this function. After the first sort all data
-            // should be inserted in sorted order.
-            if (fRunOnce)
-            {
-                assert(vSizes.size() == nWindow);
-                std::sort(vSizes.begin(), vSizes.end());
-                fRunOnce = false;
-            }
-
-            InsertInSortedOrder(nBlockSize, vSizes);
-        }
-
-        vSizes_Unsorted.push_back(nBlockSize);
+        window.PushNewest(nBlockSize);
     }
 
     // update *pindexTip for the next call to CaculateMedianSize()
     *pindexTip = pindexNew;
 
     // Calculate the median value if we've met our window target
-    assert(vSizes_Unsorted.size() == vSizes.size());
-    assert(vSizes.size() <= nWindow + 1);
-    if (vSizes.size() == nWindow + 1)
+    assert(window.size() <= nWindow + 1);
+    if (window.size() == nWindow + 1)
     {
-        try
-        {
-            nMedianSize = CalculateMedian(vSizes);
-        }
-        catch (...)
-        {
-            assert("Incorrect number of elements for median size calculation");
-        }
+        // An even count has no middle size: leave nMedianSize as it is, as before
+        if (window.size() % 2)
+            nMedianSize = window.Median();
 
         // remove the oldest value
-        uint64_t nSizeToRemove = vSizes_Unsorted.front();
-        auto it = std::find(vSizes.begin(), vSizes.end(), nSizeToRemove);
-        assert(it != vSizes.end());
-        {
-            vSizes.erase(it);
-            vSizes_Unsorted.pop_front();
-        }
-
-        assert(vSizes.size() == nWindow);
-        assert(vSizes_Unsorted.size() == nWindow);
-
+        window.PopOldest();
         return true;
     }
 
@@ -172,10 +168,10 @@ uint64_t CalculateNextMaxBlockSize(CBlockIndex *pindexPrev, uint64_t nBlockSize)
     // determine the next max blocksize.
     uint64_t nMedianShortWindow = 0;
     bool fShortWindow = CalculateMedianSize(pindexPrev, nBlockSize, Params().GetConsensus().nShortBlockWindow,
-        vSizesShortWindow, vSizesShortWindow_Unsorted, &pindexTip_ShortWindow, fRunOnceShortWindow, nMedianShortWindow);
+        shortWindow, &pindexTip_ShortWindow, nMedianShortWindow);
     uint64_t nMedianLongWindow = 0;
-    bool fLongWindow = CalculateMedianSize(pindexPrev, nBlockSize, Params().GetConsensus().nLongBlockWindow,
-        vSizesLongWindow, vSizesLongWindow_Unsorted, &pindexTip_LongWindow, fRunOnceLongWindow, nMedianLongWindow);
+    bool fLongWindow = CalculateMedianSize(pindexPrev, nBlockSize, Params().GetConsensus().nLongBlockWindow, longWindow,
+        &pindexTip_LongWindow, nMedianLongWindow);
 
     // In general we will have both the long and short window median values, however during the initial mining
     // of the new chain we may not yet have either the short window or both short and long window median values.
