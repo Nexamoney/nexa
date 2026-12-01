@@ -833,7 +833,7 @@ void InitParameterInteraction()
     }
 
     // -zapwallettx implies a rescan
-    if (GetArg("-zapwallettxes", 0) != 0)
+    if (GetBoolArg("-zapwallettxes", false) || GetArg("-zapwallettxes", 0) == 2)
     {
         if (SoftSetBoolArg("-rescan", true))
             LOGA("%s: parameter interaction: -zapwallettxes=<mode> -> setting -rescan=1\n", __func__);

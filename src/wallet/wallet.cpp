@@ -5006,7 +5006,7 @@ bool InitLoadWallet()
 
     // needed to restore wallet transaction meta data after -zapwallettxes
     std::vector<CWalletTxRef> vWtx;
-    if (GetArg("-zapwallettxes", 0) != 0)
+    if (GetBoolArg("-zapwallettxes", false) || GetArg("-zapwallettxes", 0) == 2)
     {
         uiInterface.InitMessage(_("Zapping all transactions from wallet..."));
         CWallet *tempWallet = new CWallet(walletFile);
@@ -5159,7 +5159,7 @@ bool InitLoadWallet()
         walletInstance->SetBestChain(chainActive.GetLocator());
         nWalletDBUpdated++;
         // Restore wallet transaction metadata after -zapwallettxes=1
-        if (GetArg("-zapwallettxes", 0) != 0 && GetArg("-zapwallettxes", "1") != "2")
+        if (GetBoolArg("-zapwallettxes", false))
         {
             CWalletDB walletdb(walletFile);
 

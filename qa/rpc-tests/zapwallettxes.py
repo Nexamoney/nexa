@@ -79,6 +79,15 @@ class ZapWalletTXesTest (BitcoinTestFramework):
         tx0 = self.nodes[0].gettransaction(txid0)
         assert_equal(tx0['txidem'], txid0)
 
+        txid5 = self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), 100)
+        self.nodes[0].stop()
+        bitcoind_processes[0].wait()
+        self.nodes[0] = start_node(0,self.options.tmpdir, ["-zapwallettxes"])
+
+        assert_raises(JSONRPCException, self.nodes[0].gettransaction, [txid5])
+        tx0 = self.nodes[0].gettransaction(txid0)
+        assert_equal(tx0['txidem'], txid0)
+
 
 if __name__ == '__main__':
     ZapWalletTXesTest ().main ()
