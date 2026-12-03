@@ -232,6 +232,13 @@ BOOST_AUTO_TEST_CASE(wait_covers_unregistered_validation_thread)
         MilliSleep(10);
 }
 
+// ActivateBestChain is called without a block at startup, so BlockExtendsChain must accept a null block.
+BOOST_AUTO_TEST_CASE(no_block_does_not_extend_a_chain_being_validated)
+{
+    BOOST_REQUIRE(PV != nullptr);
+    BOOST_CHECK(!PV->BlockExtendsChain(nullptr));
+}
+
 
 BOOST_AUTO_TEST_CASE(getblocktxn_rejects_repeated_indexes)
 {

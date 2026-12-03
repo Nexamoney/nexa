@@ -475,7 +475,8 @@ bool CParallelValidation::IsReorgInProgress()
 
 bool CParallelValidation::BlockExtendsChain(const ConstCBlockRef pblock)
 {
-    if (!IsSummaryBlock(pblock))
+    // pblock is null when ActivateBestChain is called without a block, as it is at startup.
+    if (!pblock || !IsSummaryBlock(pblock))
         return false;
 
     LOCK(cs_blockvalidationthread);
