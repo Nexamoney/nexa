@@ -1542,11 +1542,12 @@ bool ProcessMessage(CNode *pfrom,
         std::set<uint256> setDagFromPeer;
         vRecv >> setDagFromPeer;
 
-        std::vector<CTreeNodeRef> dag;
         auto sumblk = chainActive.Tip();
         // int subblockConsensusEnforcement = Params().GetConsensus().tailstormEnforceDepth;
         for (int i = 0; i < 2; i++) // TEST: only provide the tip: subblockConsensusEnforcement + 1; i++)
         {
+            // Each summary has its own dag of up to k - 1 subblocks
+            std::vector<CTreeNodeRef> dag;
             tailstormForest.GetBestDagFor(sumblk->GetBlockHash(), dag);
             LOG(NET, "Responding to DAG request from node %s, for sumblk %ld:%s with %ld subblocks",
                 pfrom ? pfrom->GetLogName() : "nullptr", sumblk->height(), sumblk->GetBlockHash().ToString(),
