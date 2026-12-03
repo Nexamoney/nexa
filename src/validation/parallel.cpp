@@ -549,6 +549,33 @@ void CParallelValidation::HandleBlockMessage(CNode *pfrom, const string &strComm
             }
         }
 
+        // A subblock stays an orphan until the parent subblocks it names are held. A parent is normally fetched
+        // when its header is announced. A node that was not connected at the time misses the announcement, and a
+        // node that restarts loses the subblocks it held, because they are kept in memory only. A summary asks
+        // only for the subblocks it proves, so an uncle's parents are not covered by that request either, and the
+        // summary cannot connect while the uncle is an orphan. Ask the peer that sent the subblock for any parent
+        // we do not hold, near the chain tip only. A parent that arrives as an orphan has its own parents asked
+        // for the same way.
+        const Consensus::Params &consensus = chainparams.GetConsensus();
+        if (pfrom && pblock->IsSubblock() &&
+            (int64_t)pblock->height > (int64_t)chainActive.Height() - consensus.tailstormEnforceDepth)
+        {
+            std::vector<CInv> vGetData;
+            for (const uint256 &prevhash : GetPrevHashes(pblock->GetBlockHeader()))
+            {
+                // The summary the subblock is built on is not a subblock. A subblock has at most k - 1 parents.
+                if (prevhash != pblock->hashPrevBlock && !tailstormForest.Contains(prevhash) &&
+                    vGetData.size() < consensus.tailstorm_k - 1)
+                    vGetData.emplace_back(MSG_BLOCK, prevhash);
+            }
+            if (!vGetData.empty())
+            {
+                LOG(DAG | NET, "Subblock %s is missing %u parent subblock(s); requesting them from peer=%s\n",
+                    pblock->GetHash().ToString(), (unsigned int)vGetData.size(), pfrom->GetLogName());
+                requester.AskFor(vGetData, pfrom, objType::SUBBLOCK);
+            }
+        }
+
         // If we couldn't get a validation thread and this is a tailstorm
         // tailstorm summary block then just add it directly to the summary
         // block orphan map.

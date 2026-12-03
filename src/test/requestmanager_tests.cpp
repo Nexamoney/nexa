@@ -23,6 +23,8 @@
 #include "unlimited.h"
 #include "util.h"
 #include "utilstrencodings.h"
+#include "validation/dag.h"
+#include "validation/parallel.h"
 #include "validation/tailstorm.h"
 #include "validation/validation.h"
 #include "version.h"
@@ -1974,6 +1976,76 @@ BOOST_AUTO_TEST_CASE(askfor_light_client_gets_baseline_share)
 
     access.CleanupTxnRequests();
     BOOST_CHECK_EQUAL(access.GetTxnRequestCount(), 0);
+}
+
+// A subblock built on the summary, naming the given parent subblocks, mined at the target.
+static CBlockRef MakeRequestTestSubblock(const CBlockIndex *summary, const std::vector<uint256> &vParents)
+{
+    CBlockRef block = MakeBlockRef();
+    block->hashPrevBlock = summary->GetBlockHash();
+    block->height = summary->height() + 1;
+    block->nTime = summary->GetBlockTime() + 1;
+    CDataStream ds(SER_NETWORK, PROTOCOL_VERSION);
+    ds << uint8_t(DEFAULT_MINER_DATA_SUBBLOCK_VERSION) << vParents;
+    block->minerData.assign(ds.begin(), ds.end());
+    block->nBits = GetNextWorkRequired(summary, block.get(), Params().GetConsensus());
+    CMutableTransaction coinbase;
+    coinbase.vout.emplace_back(0, CScript() << OP_RETURN << block->height << std::vector<uint8_t>(MIN_TX_SIZE, 0));
+    block->vtx.push_back(MakeTransactionRef(coinbase));
+    block->nonce.resize(3);
+    block->UpdateHeader();
+    // Subblock proof of work commits to the summary it is built on
+    const uint256 commitment = block->GetMiningHeaderCommitment();
+    for (uint32_t n = 0; !CheckProofOfWork(
+             ::GetMiningHash(commitment, block->nonce), block->hashPrevBlock, block->nBits, Params().GetConsensus());
+         n++)
+    {
+        BOOST_REQUIRE(n < (1 << 23));
+        for (unsigned int x = 0; x < block->nonce.size(); x++)
+            block->nonce[x] = (n >> (x * 8)) & 255;
+    }
+    return block;
+}
+
+// A subblock names its parent subblocks. When one arrives and a parent is not held it is kept as an
+// orphan, and the parent must be asked for from the peer that sent it.
+BOOST_FIXTURE_TEST_CASE(missing_parent_of_a_received_subblock_is_requested, RegtestRequestSetup)
+{
+    CRequestManagerTest rman(&requester);
+    requester.InitializeNodeState(node.GetId());
+    nMiningForkTime = chainActive.Tip()->GetMedianTimePast();
+    const CBlockIndex *summary = chainActive.Tip();
+    BOOST_REQUIRE(IsUpgrade2Pending(summary));
+
+    // The first subblock on the summary has no parent subblock, so nothing is asked for
+    CBlockRef first = MakeRequestTestSubblock(summary, {});
+    PV->HandleBlockMessage(&node, NetMsgType::BLOCK, first);
+    BOOST_REQUIRE(tailstormForest.Contains(first->GetHash()));
+    BOOST_CHECK(rman.GetMapBlkToAdd().empty());
+
+    // A subblock whose parent is held asks for nothing
+    CBlockRef child = MakeRequestTestSubblock(summary, {first->GetHash()});
+    PV->HandleBlockMessage(&node, NetMsgType::BLOCK, child);
+    BOOST_REQUIRE(tailstormForest.Contains(child->GetHash()));
+    BOOST_CHECK(rman.GetMapBlkToAdd().empty());
+
+    // A subblock whose parent is not held is kept, and the parent is asked for
+    const uint256 missingParent = GetRandHash();
+    CBlockRef orphan = MakeRequestTestSubblock(summary, {missingParent});
+    PV->HandleBlockMessage(&node, NetMsgType::BLOCK, orphan);
+    BOOST_REQUIRE(tailstormForest.Contains(orphan->GetHash()));
+    std::map<uint256, CUnknownObj> mapQueued = rman.GetMapBlkToAdd();
+    BOOST_CHECK_MESSAGE(mapQueued.count(missingParent) == 1, "the missing parent subblock was not requested");
+    BOOST_CHECK_EQUAL(mapQueued.size(), mapQueued.count(missingParent));
+    mapQueued.clear();
+
+    tailstormForest.Clear();
+    rman.ClearMapBlkToAdd();
+    requester.MapBlocksInFlightClear();
+    requester.RemoveNodeState(node.GetId());
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
