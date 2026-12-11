@@ -9,6 +9,8 @@
 #include "daa.h"
 #include "main.h"
 #include "miner.h"
+#include "net.h"
+#include "net_processing.h"
 #include "pow.h"
 #include "test/test_nexa.h"
 #include "txadmission.h"
@@ -4188,6 +4190,84 @@ BOOST_AUTO_TEST_CASE(invalid_subblock_body_is_rejected_without_index)
     BOOST_CHECK(state.IsInvalid());
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-blk-length");
     BOOST_CHECK(LookupBlockIndex(block->GetHash()) == nullptr);
+}
+
+// A peer that asks for the dag is sent the subblocks built on the tip and those built on the summary
+// before it, each up to the k - 1 a summary can hold.
+BOOST_AUTO_TEST_CASE(dag_request_is_answered_for_the_tip_and_the_summary_before_it)
+{
+    const uint32_t tailstormK = Params().GetConsensus().tailstorm_k;
+    PreviousEpochTestChain chain(&coinsCache, 150, 151);
+    std::set<uint256> setExpected;
+
+    // k - 1 subblocks built on the earlier summary
+    std::vector<CTreeNodeRef> summarySubblocks;
+    {
+        ScopedChainTip earlierTip(&chain.previousSummary);
+        for (uint32_t i = 0; i < tailstormK - 1; ++i)
+        {
+            ConstCBlockRef subblock = MakeTestSubblock(chain.previousSummary, {}, static_cast<unsigned char>(160 + i));
+            BOOST_REQUIRE(tailstormForest.Insert(subblock));
+            summarySubblocks.push_back(MakeTreeNodeRef(subblock));
+            setExpected.insert(subblock->GetHash());
+        }
+    }
+
+    // The summary that proves them, as the tip
+    std::vector<uint8_t> currentMinerData = GenerateMinerData(tailstormK, summarySubblocks, chain.olderHash);
+    CBlockHeader currentHeader =
+        MakeTestSummaryHeader(chain.previousHash, 2, chain.previousSummary.chainWork(), 152, currentMinerData);
+    CBlockIndex currentSummary(currentHeader);
+    currentSummary.pprev = &chain.previousSummary;
+    currentSummary.nStatus |= BLOCK_LINKED;
+    currentSummary.nNextMaxBlockSize = Params().GetConsensus().nNextMaxBlockSize;
+    const uint256 currentHash = currentHeader.GetHash();
+    ScopedBlockIndexEntry currentEntry(currentHash, &currentSummary);
+    ConstCBlockRef currentBlock = std::make_shared<const CBlock>(currentHeader);
+    ScopedBlockCacheEntry currentCacheEntry(currentBlock, currentSummary.height());
+    ScopedChainTip scopedChainTip(&currentSummary);
+
+    // k - 1 subblocks built on the tip
+    for (uint32_t i = 0; i < tailstormK - 1; ++i)
+    {
+        ConstCBlockRef subblock = MakeTestSubblock(currentSummary, {}, static_cast<unsigned char>(170 + i));
+        BOOST_REQUIRE(tailstormForest.Insert(subblock));
+        setExpected.insert(subblock->GetHash());
+    }
+    std::vector<CTreeNodeRef> tipDag;
+    std::vector<CTreeNodeRef> earlierDag;
+    BOOST_REQUIRE(tailstormForest.GetBestDagFor(currentHash, tipDag));
+    BOOST_REQUIRE(tailstormForest.GetBestDagFor(chain.previousHash, earlierDag));
+    BOOST_REQUIRE_EQUAL(tipDag.size(), tailstormK - 1);
+    BOOST_REQUIRE_EQUAL(earlierDag.size(), tailstormK - 1);
+    BOOST_REQUIRE_EQUAL(setExpected.size(), 2 * (tailstormK - 1));
+
+    // A peer holding none of them asks for the dag
+    size_t nDistinctBlocksSent = 0;
+    {
+        CNode peer(INVALID_SOCKET, CAddress(ipaddress(0xa0b0c009, 10000)), "", true);
+        SetConnected(peer);
+        CDataStream vRecv(SER_NETWORK, PROTOCOL_VERSION);
+        vRecv << std::set<uint256>();
+        ProcessMessage(&peer, NetMsgType::GET_DAG, 0, vRecv, GetStopwatchMicros());
+
+        // Every message queued is a block, so distinct messages are distinct subblocks
+        std::set<std::string> setMessages;
+        CSerializeData data;
+        while (peer.vSendMsg.pop_front(data))
+            setMessages.insert(std::string(data.begin(), data.end()));
+        while (peer.vLowPrioritySendMsg.pop_front(data))
+            setMessages.insert(std::string(data.begin(), data.end()));
+        nDistinctBlocksSent = setMessages.size();
+
+        // The send queue must not outlive the peer
+        LOCK(cs_prioritySendQ);
+        for (auto it = vPrioritySendQ.begin(); it != vPrioritySendQ.end();)
+            it = (it->get() == &peer) ? vPrioritySendQ.erase(it) : it + 1;
+    }
+    BOOST_CHECK_MESSAGE(nDistinctBlocksSent == setExpected.size(),
+        "dag request was answered with " << nDistinctBlocksSent << " distinct subblocks, expected "
+                                         << setExpected.size());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
