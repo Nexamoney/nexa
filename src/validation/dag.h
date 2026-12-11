@@ -131,6 +131,9 @@ public:
     bool fProcessed = false;
     bool fUncle = false; // is this a subblock (uncle) from the previous summary block
     uint256 roothash; // the summary block hash of the dag that the treenode is being added to.
+    // A subblock can name several parents. This is the first one found missing from the tree when this node was
+    // last inserted, or null when none was missing.
+    uint256 hashMissingParent;
 
     ConstCBlockRef subblock = nullptr;
 

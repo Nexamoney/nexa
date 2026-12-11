@@ -939,6 +939,7 @@ CTreeNodeRef CTailstormGrove::InsertIntoTree(CTreeNodeRef newNode)
                         LOG(DAG, "%s(): Did not find prevhash %s in dag for %s", __func__, prevhash.ToString(),
                             newNode->hash.ToString());
                         fHavePrevSubblocks = false;
+                        newNode->hashMissingParent = prevhash;
                         break;
                     }
                     LOG(DAG, "%s(): Found prevhash  %s in dag for %s", __func__, prevhash.ToString(),
@@ -951,6 +952,7 @@ CTreeNodeRef CTailstormGrove::InsertIntoTree(CTreeNodeRef newNode)
             // update the ancestor information and insert this new node into the tree
             if (fHavePrevSubblocks)
             {
+                newNode->hashMissingParent.SetNull();
                 if (!setPrevNodes.empty())
                 {
                     uint32_t nBestDagHeight = 0;
@@ -1588,6 +1590,13 @@ std::set<uint256> CTailstormForest::ProcessOrphans()
                 std::vector<CTreeNodeRef> stillUnlinked;
                 for (auto &node : pending)
                 {
+                    // An orphan waiting for a parent subblock cannot be inserted until that parent is in a grove.
+                    if (!node->hashMissingParent.IsNull() && !mapAllGrovesByNode.count(node->hashMissingParent))
+                    {
+                        stillUnlinked.push_back(node);
+                        continue;
+                    }
+
                     const uint256 hash = node->hash;
                     if (_Insert(node))
                     {
