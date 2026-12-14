@@ -128,20 +128,21 @@ void FinalizeNode(NodeId nodeid)
         if (state->fSyncStarted)
             nSyncStarted--;
 
-        // If all peers are disconnected then set the initial sync complete flag to false.
-        if (nSyncStarted == 0)
-        {
-            bool fInit = false;
-            IsInitialSyncCompleteInit(&fInit);
-            fInit = true;
-            IsInitialBlockDownloadInit(&fInit);
-        }
-
         nPreferredDownload.fetch_sub(state->fPreferredDownload);
     }
 
     // Remove nodestate tracking
     nodestate.RemoveNodeState(nodeid);
+
+    // With no peer left attached the node can no longer tell whether it is in step with the network, so it
+    // starts over as syncing.
+    if (nodestate.Empty())
+    {
+        bool fInit = false;
+        IsInitialSyncCompleteInit(&fInit);
+        fInit = true;
+        IsInitialBlockDownloadInit(&fInit);
+    }
 }
 
 } // namespace

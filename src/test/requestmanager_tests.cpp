@@ -39,6 +39,7 @@
 
 extern CTweak<uint64_t> grapheneMaxVersionSupported;
 extern CTweak<unsigned int> txRetryInterval;
+extern std::atomic<int> nSyncStarted;
 
 class CRequestManagerTest
 {
