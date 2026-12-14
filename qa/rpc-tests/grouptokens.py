@@ -828,8 +828,12 @@ class GroupTokensTest (BitcoinTestFramework):
         waitFor(waitTime, lambda: self.nodes[0].gettxpoolinfo()['size'] == 3)
         self.nodes[0].token("melt", grp_node0, 2)
         waitFor(waitTime, lambda: self.nodes[0].gettxpoolinfo()['size'] == 4)
-        self.nodes[2].token("melt", grp_node2, 10)
-        waitFor(waitTime, lambda: self.nodes[0].gettxpoolinfo()['size'] == 5)
+        melt_tx = self.nodes[2].token("melt", grp_node2, 10)
+        melt_hex = self.nodes[2].gettransaction(melt_tx)["hex"]
+        melt_outpoints = {out["outpoint"] for out in self.nodes[2].decoderawtransaction(melt_hex)["vout"]}
+        waitFor(waitTime, lambda: any(auth["mint"] and auth["outpoint"] in melt_outpoints
+                                      for auth in self.nodes[2].token("authority", "list", grp_node2)),
+                "node 2 wallet did not find the replacement mint authority")
         self.nodes[2].token("mint", grp_node2, mint2_0, 1400)
         waitFor(waitTime, lambda: self.nodes[2].gettxpoolinfo()['size'] == 6)
         self.nodes[2].token("melt", grp_node2, 10)
@@ -1237,8 +1241,9 @@ class GroupTokensTest (BitcoinTestFramework):
 
         # create a mint authority on node 2 and then check balance again
         n2addr = self.nodes[2].getnewaddress()
-        self.nodes[0].token("authority", "create", grp, n2addr, "MINT", "NOCHILD")
-        self.sync_all()
+        authority_tx = self.nodes[0].token("authority", "create", grp, n2addr, "MINT", "NOCHILD")
+        waitFor(waitTime, lambda: authority_tx in self.nodes[2].getrawtxpool(),
+                "node 2 did not receive the mint authority transaction")
         self.checkTokenInfo(self.nodes[2], grp, "ZZZ", "zzz", "https://www.nexa.org", "1296fdd732e34fa750256095bb68dcd78091c49ab9382a35dce89ea15e055a63", 25, 1000, "2")
         balance = self.nodes[2].token("balance", grp)
         assert_equal(balance['balance_satoshis'], 25)
