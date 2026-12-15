@@ -69,6 +69,80 @@ static bool CalculateMedianSize_OldCode(CBlockIndex *pindex,
     return false;
 }
 
+// CalculateMedianSize as it was with a sorted vector, kept as the reference for the CMedianWindow version
+static bool CalculateMedianSize_SortedVector(CBlockIndex *pindexNew,
+    uint64_t nBlockSize,
+    uint64_t nWindow,
+    std::vector<uint64_t> &vSizes,
+    std::deque<uint64_t> &vSizes_Unsorted,
+    CBlockIndex **pindexTip,
+    bool &fRunOnce,
+    uint64_t &nMedianSize)
+{
+    if (pindexNew && pindexNew->pprev != *pindexTip)
+    {
+        vSizes.clear();
+        vSizes_Unsorted.clear();
+
+        vSizes.insert(vSizes.begin(), nBlockSize);
+        vSizes_Unsorted.push_front(nBlockSize);
+
+        if (pindexNew->pprev)
+        {
+            CBlockIndex *pindex = pindexNew->pprev;
+            vSizes.resize(nWindow + 1);
+            for (uint64_t i = 1; i <= nWindow; i++)
+            {
+                vSizes[i] = pindex->GetBlockSize();
+                vSizes_Unsorted.push_front(pindex->GetBlockSize());
+
+                if (!pindex->pprev)
+                {
+                    vSizes.resize(i + 1);
+                    break;
+                }
+                pindex = pindex->pprev;
+            }
+        }
+        std::sort(vSizes.begin(), vSizes.end());
+    }
+    else
+    {
+        if (vSizes.size() < nWindow)
+        {
+            vSizes.push_back(nBlockSize);
+        }
+        else
+        {
+            if (fRunOnce)
+            {
+                std::sort(vSizes.begin(), vSizes.end());
+                fRunOnce = false;
+            }
+            InsertInSortedOrder(nBlockSize, vSizes);
+        }
+        vSizes_Unsorted.push_back(nBlockSize);
+    }
+
+    *pindexTip = pindexNew;
+
+    if (vSizes.size() == nWindow + 1)
+    {
+        try
+        {
+            nMedianSize = CalculateMedian(vSizes);
+        }
+        catch (...)
+        {
+        }
+        uint64_t nSizeToRemove = vSizes_Unsorted.front();
+        vSizes.erase(std::find(vSizes.begin(), vSizes.end(), nSizeToRemove));
+        vSizes_Unsorted.pop_front();
+        return true;
+    }
+    return false;
+}
+
 BOOST_FIXTURE_TEST_SUITE(miner_tests, TestingSetup)
 
 
@@ -1070,9 +1144,7 @@ BOOST_AUTO_TEST_CASE(AdaptiveBlockSize)
 
     // Create a blockindex which has random block sizes and multiple forks and
     // then test the old code vs the new code in regards to median blocksize calculation.
-    std::vector<uint64_t> vSizes;
-    std::deque<uint64_t> vSizes_Unsorted;
-    bool fRunOnce = true;
+    CMedianWindow window;
     CBlockIndex *pindexTip = nullptr;
     uint64_t nWindow = 500;
     uint64_t nMultiplyer = 0;
@@ -1099,8 +1171,7 @@ BOOST_AUTO_TEST_CASE(AdaptiveBlockSize)
 
         uint64_t nMedian1 = 0;
         uint64_t nMedian2 = 0;
-        bool fMedian1 =
-            CalculateMedianSize(pindex, nBlockSize, nWindow, vSizes, vSizes_Unsorted, &pindexTip, fRunOnce, nMedian1);
+        bool fMedian1 = CalculateMedianSize(pindex, nBlockSize, nWindow, window, &pindexTip, nMedian1);
         bool fMedian2 = CalculateMedianSize_OldCode(pindex->pprev, nBlockSize, nWindow, nMedian2);
         BOOST_CHECK_EQUAL(fMedian1, fMedian2);
         BOOST_CHECK_EQUAL(nMedian1, nMedian2);
@@ -1122,8 +1193,8 @@ BOOST_AUTO_TEST_CASE(AdaptiveBlockSize)
 
             uint64_t nMedianFork1 = 0;
             uint64_t nMedianFork2 = 0;
-            bool fMedianFork1 = CalculateMedianSize(
-                pindexFork, nBlockSizeFork, nWindow, vSizes, vSizes_Unsorted, &pindexTip, fRunOnce, nMedianFork1);
+            bool fMedianFork1 =
+                CalculateMedianSize(pindexFork, nBlockSizeFork, nWindow, window, &pindexTip, nMedianFork1);
             bool fMedianFork2 = CalculateMedianSize_OldCode(pindexFork->pprev, nBlockSizeFork, nWindow, nMedianFork2);
             BOOST_CHECK_EQUAL(fMedianFork1, fMedianFork2);
             BOOST_CHECK_EQUAL(nMedianFork1, nMedianFork2);
@@ -1137,6 +1208,110 @@ BOOST_AUTO_TEST_CASE(AdaptiveBlockSize)
     }
 }
 
+
+BOOST_AUTO_TEST_CASE(AdaptiveBlockSizeMatchesSortedVector)
+{
+    // Drive CalculateMedianSize and the sorted vector version with the same calls: both ways AcceptBlockHeader
+    // calls it, forks, restarts, odd and even windows and many repeated sizes. Forks and restarts only happen
+    // once the window is full, so every rebuild sees a whole window. The sorted vector version is wrong when a
+    // rebuild leaves the window short after it was full once, see AdaptiveBlockSizeRefillAfterShorterBranch.
+    for (uint64_t nWindow : {150, 151})
+    {
+        std::vector<std::unique_ptr<CBlockIndex> > blocks;
+        auto newBlock = [&blocks](CBlockIndex *pprev, uint64_t nSize)
+        {
+            blocks.emplace_back(new CBlockIndex());
+            CBlockIndex *pindex = blocks.back().get();
+            pindex->SetBlockHeader(std::make_shared<CBlockHeader>(CBlockHeader()));
+            pindex->SetBlockHeaderHeight(pprev ? pprev->height() + 1 : 0);
+            pindex->SetBlockHeaderSize(nSize);
+            pindex->SetBlockHeaderBits(1);
+            pindex->pprev = pprev;
+            return pindex;
+        };
+        auto randomSize = []() -> uint64_t
+        { return InsecureRandRange(8) ? 200 + InsecureRandRange(4) : 1000 + InsecureRandRange(1000000); };
+
+        CMedianWindow window;
+        CBlockIndex *pindexTip = nullptr;
+
+        std::vector<uint64_t> vSizesRef;
+        std::deque<uint64_t> vSizesRef_Unsorted;
+        bool fRunOnceRef = true;
+        CBlockIndex *pindexTipRef = nullptr;
+
+        std::vector<CBlockIndex *> chain = {newBlock(nullptr, randomSize())};
+        for (int n = 0; n < 5000; n++)
+        {
+            if (chain.size() > nWindow + 25)
+            {
+                if (InsecureRandRange(20) == 0)
+                    chain.resize(chain.size() - InsecureRandRange(20));
+                if (InsecureRandRange(200) == 0)
+                    pindexTip = pindexTipRef = nullptr;
+            }
+            CBlockIndex *pindex = newBlock(chain.back(), randomSize());
+            chain.push_back(pindex);
+            CBlockIndex *pindexArg = InsecureRandRange(2) ? pindex : pindex->pprev;
+
+            uint64_t nMedian = 0;
+            uint64_t nMedianRef = 0;
+            bool fMedian = CalculateMedianSize(pindexArg, pindex->GetBlockSize(), nWindow, window, &pindexTip, nMedian);
+            bool fMedianRef = CalculateMedianSize_SortedVector(pindexArg, pindex->GetBlockSize(), nWindow, vSizesRef,
+                vSizesRef_Unsorted, &pindexTipRef, fRunOnceRef, nMedianRef);
+            BOOST_CHECK_EQUAL(fMedian, fMedianRef);
+            BOOST_CHECK_EQUAL(nMedian, nMedianRef);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(AdaptiveBlockSizeRefillAfterShorterBranch)
+{
+    // The window fills, the chain switches to a branch that is shorter than the window, and the window fills
+    // again with sizes that do not arrive in sorted order.
+    const uint64_t nWindow = 4;
+    std::vector<std::unique_ptr<CBlockIndex> > blocks;
+    auto newBlock = [&blocks](CBlockIndex *pprev, uint64_t nSize)
+    {
+        blocks.emplace_back(new CBlockIndex());
+        CBlockIndex *pindex = blocks.back().get();
+        pindex->SetBlockHeader(std::make_shared<CBlockHeader>(CBlockHeader()));
+        pindex->SetBlockHeaderHeight(pprev ? pprev->height() + 1 : 0);
+        pindex->SetBlockHeaderSize(nSize);
+        pindex->SetBlockHeaderBits(1);
+        pindex->pprev = pprev;
+        return pindex;
+    };
+
+    CMedianWindow window;
+    CBlockIndex *pindexTip = nullptr;
+    // Adds a block and returns the median, or 0 while the window is not full. The median must be the middle
+    // of the sorted sizes of the block and its nWindow ancestors.
+    auto addBlock = [&](CBlockIndex *pprev, uint64_t nSize)
+    {
+        CBlockIndex *pindex = newBlock(pprev, nSize);
+        uint64_t nMedian = 0;
+        uint64_t nMedianSorted = 0;
+        bool fMedian = CalculateMedianSize(pindex, nSize, nWindow, window, &pindexTip, nMedian);
+        bool fMedianSorted = CalculateMedianSize_OldCode(pprev, nSize, nWindow, nMedianSorted);
+        BOOST_CHECK_EQUAL(fMedian, fMedianSorted);
+        BOOST_CHECK_EQUAL(nMedian, nMedianSorted);
+        return std::make_pair(pindex, nMedian);
+    };
+
+    CBlockIndex *pindexGenesis = newBlock(nullptr, 10);
+    CBlockIndex *pindex1 = addBlock(pindexGenesis, 20).first;
+    CBlockIndex *pindex = addBlock(pindex1, 30).first;
+    pindex = addBlock(pindex, 60).first;
+    BOOST_CHECK_EQUAL(addBlock(pindex, 70).second, 30); // the window is full for the first time
+
+    // A branch from the first block: the rebuilt window holds 3 sizes
+    pindex = addBlock(pindex1, 40).first;
+    pindex = addBlock(pindex, 5).first;
+    // The sizes are 10 20 40 5 25. The sorted vector version returned 25 here: it had appended the 5 without
+    // sorting and did not sort again, because the window had been full once before.
+    BOOST_CHECK_EQUAL(addBlock(pindex, 25).second, 20);
+}
 
 BOOST_AUTO_TEST_CASE(AncestorTests)
 {
