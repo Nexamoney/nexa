@@ -62,6 +62,10 @@ static const unsigned int DEFAULT_MIN_TX_REQUEST_RETRY_INTERVAL = 5 * 1000 * 100
 // When should I request a block from someone else (in microseconds).
 static const unsigned int DEFAULT_MIN_BLK_REQUEST_RETRY_INTERVAL = 5 * 1000 * 1000;
 
+// The longest a block request waits on a busy peer, beyond the retry interval, before it is made again (in
+// microseconds).
+static const int64_t MAX_BLK_REQUEST_RETRY_ALLOWANCE = 30 * 1000 * 1000;
+
 // Max requests in a singe getdata message
 static const unsigned int MAX_GETDATA_REQUESTS = 1000;
 
