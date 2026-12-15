@@ -1122,9 +1122,19 @@ void CRequestManager::SendRequests()
                         }
                         CRequestManagerNodeState *state = &it->second;
 
+                        // A peer that has not yet delivered a block has no average response time to allow for.
                         LOCK(next.noderef.get()->cs_nAvgBlkResponseTime);
-                        item.lastRequestTime =
-                            now + (next.noderef.get()->nAvgBlkResponseTime * 1000000 * 5 * state->nBlocksInFlight);
+                        const double nAvgResponse = std::max(0.0, next.noderef.get()->nAvgBlkResponseTime);
+                        const double nAllowance = nAvgResponse * 1000000 * 5 * state->nBlocksInFlight;
+                        item.lastRequestTime = now + std::min(nAllowance, (double)MAX_BLK_REQUEST_RETRY_ALLOWANCE);
+                        if (nAllowance > MAX_BLK_REQUEST_RETRY_ALLOWANCE)
+                        {
+                            LOG(REQ,
+                                "Retry allowance for %s limited to %d secs from %d secs, %d blocks in flight on %s\n",
+                                item.obj.ToString(), MAX_BLK_REQUEST_RETRY_ALLOWANCE / 1000000,
+                                (int64_t)(nAllowance / 1000000), state->nBlocksInFlight,
+                                next.noderef.get()->GetLogName());
+                        }
                     }
                     item.nDownloadingSince = 0;
                     bool fReqBlkResult = false;

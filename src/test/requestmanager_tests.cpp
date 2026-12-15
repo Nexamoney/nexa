@@ -2049,4 +2049,119 @@ BOOST_FIXTURE_TEST_CASE(missing_parent_of_a_received_subblock_is_requested, Regt
     ClearPrioritySendReferences(node);
 }
 
+// A peer that has not yet delivered a block has no average response time. A block requested from it is
+// not asked for again until the retry interval has passed.
+BOOST_FIXTURE_TEST_CASE(block_request_to_a_peer_with_no_average_is_not_retried_at_once, RegtestRequestSetup)
+{
+    // Full block requests only
+    const bool fGraphene = GetBoolArg("-use-grapheneblocks", true);
+    const bool fThin = GetBoolArg("-use-thinblocks", true);
+    const bool fCompact = GetBoolArg("-use-compactblocks", true);
+    SetBoolArg("-use-grapheneblocks", false);
+    SetBoolArg("-use-thinblocks", false);
+    SetBoolArg("-use-compactblocks", false);
+
+    CRequestManagerTest rman_access(&requester);
+    {
+        CNode other(INVALID_SOCKET, CAddress(ipaddress(0xa0b0c003, 10000)), "", true);
+        SetConnected(other);
+
+        // Neither source has delivered a block, and each has four other blocks in flight
+        for (CNode *peer : {&node, &other})
+        {
+            {
+                LOCK(peer->cs_nAvgBlkResponseTime);
+                BOOST_REQUIRE(peer->nAvgBlkResponseTime < 0);
+            }
+            for (int i = 0; i < 4; i++)
+                requester.MarkBlockAsInFlight(peer->GetId(), GetRandHash(), objType::BLOCK);
+        }
+        auto requestsSent = [&]()
+        {
+            return node.vLowPrioritySendMsg.size() + node.vSendMsg.size() + other.vLowPrioritySendMsg.size() +
+                   other.vSendMsg.size();
+        };
+
+        const CInv inv(MSG_BLOCK, GetRandHash());
+        requester.AskFor(inv, &node, objType::BLOCK);
+        requester.AskFor(inv, &other, objType::BLOCK);
+        requester.SendRequests();
+        BOOST_REQUIRE_EQUAL(requestsSent(), 1);
+
+        // The retry interval has not passed, so the second source is not asked yet
+        requester.SendRequests();
+        BOOST_CHECK_MESSAGE(requestsSent() == 1, "block request was retried before the retry interval had passed");
+
+        // Release the request and its references to both peers
+        rman_access.Cleanup(inv);
+        std::map<uint256, CUnknownObj> mapTmp;
+        requester.RunBlockDeleter(mapTmp);
+        rman_access.ClearMapBlkToAdd();
+        rman_access.ClearNodeState(node.GetId());
+        rman_access.ClearNodeState(other.GetId());
+        requester.MapBlocksInFlightClear();
+        thinrelay.ClearBlockRelayTimer(inv.hash);
+        other.vSendMsg.clear();
+        other.vLowPrioritySendMsg.clear();
+        ClearPrioritySendReferences(other);
+    }
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+    SetBoolArg("-use-grapheneblocks", fGraphene);
+    SetBoolArg("-use-thinblocks", fThin);
+    SetBoolArg("-use-compactblocks", fCompact);
+}
+
+// A block request is given longer before it is made again when its peer is slow or has other blocks in flight.
+// That allowance has a limit, so an unanswered request to a busy peer is still retried promptly.
+BOOST_FIXTURE_TEST_CASE(block_request_to_a_busy_peer_is_retried_within_the_allowance_limit, RegtestRequestSetup)
+{
+    // Full block requests only
+    const bool fGraphene = GetBoolArg("-use-grapheneblocks", true);
+    const bool fThin = GetBoolArg("-use-thinblocks", true);
+    const bool fCompact = GetBoolArg("-use-compactblocks", true);
+    SetBoolArg("-use-grapheneblocks", false);
+    SetBoolArg("-use-thinblocks", false);
+    SetBoolArg("-use-compactblocks", false);
+    CRequestManagerTest rman_access(&requester);
+
+    // The peer answers in 1.4 seconds on average and has 26 other blocks in flight
+    {
+        LOCK(node.cs_nAvgBlkResponseTime);
+        node.nAvgBlkResponseTime = 1.4;
+    }
+    for (int i = 0; i < 26; i++)
+        requester.MarkBlockAsInFlight(node.GetId(), GetRandHash(), objType::SUBBLOCK);
+
+    const CInv inv(MSG_BLOCK, GetRandHash());
+    requester.AskFor(inv, &node, objType::BLOCK);
+    requester.SendRequests();
+    const int64_t nSent = GetStopwatchMicros();
+    BOOST_REQUIRE_EQUAL(node.vLowPrioritySendMsg.size() + node.vSendMsg.size(), 1);
+
+    std::map<uint256, CUnknownObj> mapBlkInfo = rman_access.GetMapBlkInfo();
+    BOOST_REQUIRE(mapBlkInfo.count(inv.hash));
+    const int64_t nAllowance = mapBlkInfo[inv.hash].lastRequestTime - nSent;
+    BOOST_CHECK_MESSAGE(nAllowance <= MAX_BLK_REQUEST_RETRY_ALLOWANCE,
+        strprintf("block request to a busy peer is given %d seconds beyond the retry interval, the limit is %d seconds",
+            nAllowance / 1000000, MAX_BLK_REQUEST_RETRY_ALLOWANCE / 1000000));
+
+    // Release the request and its reference to the peer
+    mapBlkInfo.clear();
+    rman_access.Cleanup(inv);
+    std::map<uint256, CUnknownObj> mapTmp;
+    requester.RunBlockDeleter(mapTmp);
+    rman_access.ClearMapBlkToAdd();
+    rman_access.ClearNodeState(node.GetId());
+    requester.MapBlocksInFlightClear();
+    thinrelay.ClearBlockRelayTimer(inv.hash);
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+    SetBoolArg("-use-grapheneblocks", fGraphene);
+    SetBoolArg("-use-thinblocks", fThin);
+    SetBoolArg("-use-compactblocks", fCompact);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
