@@ -2049,6 +2049,68 @@ BOOST_FIXTURE_TEST_CASE(missing_parent_of_a_received_subblock_is_requested, Regt
     ClearPrioritySendReferences(node);
 }
 
+// Blocks in flight from the peer must not use up the count, or nothing new is requested until they are back.
+BOOST_FIXTURE_TEST_CASE(next_blocks_skip_those_in_flight_from_peer, RegtestRequestSetup)
+{
+    CRequestManagerTest rman_access(&requester);
+    IsChainNearlySyncdSet(false); // full block requests only
+
+    // Headers for ten blocks on top of the tip, all known to the peer and none downloaded
+    std::vector<CBlockIndex *> headers;
+    {
+        LOCK(cs_main);
+        const CBlockIndex *prev = chainActive.Tip();
+        for (int i = 0; i < 10; i++)
+        {
+            CBlockHeader header;
+            header.hashPrevBlock = prev->GetBlockHash();
+            header.height = prev->height() + 1;
+            header.nTime = prev->GetBlockTime() + 1;
+            header.nBits = prev->nBits;
+            header.size = 1000;
+            header.chainWork = ArithToUint256(prev->chainWork() + GetWorkForDifficultyBits(header.nBits));
+            headers.push_back(AddToBlockIndex(Params(), header));
+            BOOST_REQUIRE(headers.back() != nullptr);
+            prev = headers.back();
+        }
+    }
+    requester.UpdateBlockAvailability(node.GetId(), headers.back()->GetBlockHash());
+
+    std::vector<CBlockIndex *> next;
+    requester.FindNextBlocksToDownload(&node, 4, next);
+    BOOST_REQUIRE_EQUAL(next.size(), 4U);
+    BOOST_CHECK(next[0] == headers[0]);
+
+    // With the first four requested, room for four more must yield the following four
+    for (CBlockIndex *pindex : next)
+        requester.AskFor(CInv(MSG_BLOCK, pindex->GetBlockHash()), &node, objType::BLOCK);
+    requester.SendRequests();
+    BOOST_REQUIRE_EQUAL(requester.GetNumBlocksInFlight(node.GetId()), 4);
+    BOOST_REQUIRE_EQUAL(rman_access.GetMapBlkInfo().size(), 4U);
+    next.clear();
+    requester.FindNextBlocksToDownload(&node, 4, next);
+    BOOST_CHECK_EQUAL(next.size(), 4U);
+    for (size_t i = 0; i < next.size(); i++)
+        BOOST_CHECK(next[i] == headers[4 + i]);
+
+    // A block that turned out invalid while in flight from the peer still ends the search
+    headers[1]->nStatus |= BLOCK_FAILED_VALID;
+    next.clear();
+    requester.FindNextBlocksToDownload(&node, 4, next);
+    BOOST_CHECK(next.empty());
+
+    // Release the requests and their references to the peer
+    for (int i = 0; i < 4; i++)
+        rman_access.Cleanup(CInv(MSG_BLOCK, headers[i]->GetBlockHash()));
+    std::map<uint256, CUnknownObj> mapTmp;
+    requester.RunBlockDeleter(mapTmp);
+    rman_access.ClearNodeState(node.GetId());
+    requester.MapBlocksInFlightClear();
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+}
+
 // A peer that has not yet delivered a block has no average response time. A block requested from it is
 // not asked for again until the retry interval has passed.
 BOOST_FIXTURE_TEST_CASE(block_request_to_a_peer_with_no_average_is_not_retried_at_once, RegtestRequestSetup)
