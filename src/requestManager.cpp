@@ -1710,6 +1710,15 @@ void CRequestManager::FindNextBlocksToDownload(CNode *node, size_t count, std::v
                     return;
                 }
 
+                {
+                    // A block in flight from this peer must not use up count, or nothing new is requested until
+                    // the outstanding blocks are back.
+                    LOCK(cs_objDownloader);
+                    auto itInFlight = mapBlocksInFlight.find(blockHash);
+                    if (itInFlight != mapBlocksInFlight.end() && itInFlight->second.count(nodeid))
+                        continue;
+                }
+
                 // Return if we've reached the end of the number of blocks we can download for this peer.
                 vBlocks.push_back(pindex);
                 if (vBlocks.size() == count)
