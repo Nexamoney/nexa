@@ -4235,6 +4235,17 @@ bool ActivateBestChainSummaryBlocks(CValidationState &state,
     if (!IsReorgInRange(pindexOldTip, pindexFork))
         return false;
 
+    // The forest supplies its target directly, bypassing the ancestor checks in FindMostWorkChain().
+    if (fDag)
+    {
+        READLOCK(cs_mapBlockIndex);
+        for (const CBlockIndex *index = pindexMostWork; index != pindexFork; index = index->pprev)
+        {
+            if (index->nStatus & BLOCK_FAILED_MASK)
+                return false;
+        }
+    }
+
     // If a reorg is needed then roll back the chain to the fork point.
     while (chainActive.Tip() && chainActive.Tip() != pindexFork)
     {

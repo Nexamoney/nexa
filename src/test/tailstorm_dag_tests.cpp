@@ -3909,6 +3909,98 @@ BOOST_AUTO_TEST_CASE(unprocessed_ancestor_parks_child_during_reorg_gap)
     BOOST_CHECK(!parent->fProcessed);
 }
 
+BOOST_AUTO_TEST_CASE(forest_honors_manual_invalidation)
+{
+    const bool originalTailstormEnabled = fTailstormEnabled.load();
+    const bool originalTemplateRecalc = forceTemplateRecalc.load();
+    const uint64_t originalForkTime = nMiningForkTime;
+    bool originalSyncComplete = IsInitialSyncComplete();
+    BOOST_SCOPE_EXIT(originalTailstormEnabled, originalTemplateRecalc, originalForkTime, originalSyncComplete)
+    {
+        fTailstormEnabled.store(originalTailstormEnabled);
+        forceTemplateRecalc.store(originalTemplateRecalc);
+        nMiningForkTime = originalForkTime;
+        IsInitialSyncCompleteInit(&originalSyncComplete);
+    }
+    BOOST_SCOPE_EXIT_END
+
+    tailstormForest.SetBackend(pcoinsTip);
+    auto mine = [](int tag) {
+        CBlockRef block = BlockAssembler(Params()).CreateNewBlock(CScript() << OP_RETURN << tag)->block;
+        block->nonce.resize(4);
+        block->UpdateHeader();
+        BOOST_REQUIRE(MineBlock(*block, 100000, Params().GetConsensus()));
+        return block;
+    };
+    auto submit = [](ConstCBlockRef block) {
+        CValidationState state;
+        BOOST_REQUIRE(ProcessSummaryBlock(state, Params(), nullptr, block, true, nullptr, SINGLE_THREADED));
+    };
+
+    fTailstormEnabled.store(false);
+    submit(mine(1));
+    nMiningForkTime = 1;
+    fTailstormEnabled.store(true);
+    bool synced = true;
+    IsInitialSyncCompleteInit(&synced);
+    for (uint32_t i = 0; i < Params().GetConsensus().tailstorm_k - 1; ++i)
+        AcceptSubblock(mine(10 + i));
+
+    // All summaries close the same epoch. The rival has more sub-block work than the eligible fork.
+    const auto tip = mine(2);
+    const auto rival = mine(3);
+    const auto eligible = mine(5);
+    BOOST_REQUIRE(tip->IsTailstormSummaryBlock());
+    submit(tip);
+    submit(rival);
+    submit(eligible);
+    CBlockIndex *index = LookupBlockIndex(rival->GetHash());
+    CBlockIndex *eligibleIndex = LookupBlockIndex(eligible->GetHash());
+    BOOST_REQUIRE(index);
+    BOOST_REQUIRE(eligibleIndex);
+    BOOST_REQUIRE(tailstormForest.Insert(MakeTestSubblock(*index, {}, 4)));
+    BOOST_REQUIRE(tailstormForest.Insert(MakeTestSubblock(*index, {}, 6)));
+    BOOST_REQUIRE(tailstormForest.Insert(MakeTestSubblock(*eligibleIndex, {}, 7)));
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == tip->GetHash());
+
+    CallRPC("invalidateblock " + rival->GetHash().GetHex());
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == tip->GetHash());
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        tailstormForest.CheckForReorg();
+        BOOST_CHECK(chainActive.Tip()->GetBlockHash() == eligible->GetHash());
+        BOOST_CHECK(pcoinsTip->GetBestBlock() == eligible->GetHash());
+    }
+
+    // Direct activation must refuse a failed target before disconnecting the tip.
+    {
+        LOCK(cs_main);
+        TxAdmissionPause pause;
+        CValidationState state;
+        BOOST_CHECK(!ActivateBestChainSummaryBlocks(state, Params(), index, nullptr, SINGLE_THREADED, true));
+        BOOST_CHECK(chainActive.Tip()->GetBlockHash() == eligible->GetHash());
+        BOOST_CHECK(pcoinsTip->GetBestBlock() == eligible->GetHash());
+
+        // Check an unflagged target whose ancestor failed, independent of status propagation.
+        const CBlockHeader descendantHeader =
+            MakeTestSummaryHeader(rival->GetHash(), index->height() + 1, index->chainWork(), 8);
+        CBlockIndex descendant(descendantHeader);
+        const uint256 descendantHash = descendantHeader.GetHash();
+        descendant.phashBlock = &descendantHash;
+        descendant.pprev = index;
+        BOOST_REQUIRE(!(descendant.nStatus & BLOCK_FAILED_MASK));
+        BOOST_CHECK(!ActivateBestChainSummaryBlocks(state, Params(), &descendant, nullptr, SINGLE_THREADED, true));
+        BOOST_CHECK(chainActive.Tip()->GetBlockHash() == eligible->GetHash());
+        BOOST_CHECK(pcoinsTip->GetBestBlock() == eligible->GetHash());
+
+        // Clear the failure flags without triggering the RPC rollback to the fork.
+        BOOST_REQUIRE(ReconsiderBlock(state, index));
+    }
+    tailstormForest.CheckForReorg();
+    BOOST_CHECK(chainActive.Tip() == index);
+    BOOST_CHECK(pcoinsTip->GetBestBlock() == rival->GetHash());
+}
+
 // Requests received while a pass is waiting for the protected state are covered by that pass. The
 // request flag must remain pending until the pass acquires the state locks and takes its snapshot.
 BOOST_AUTO_TEST_CASE(checkforreorg_consumes_request_at_state_snapshot)
