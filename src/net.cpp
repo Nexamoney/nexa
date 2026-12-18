@@ -3340,10 +3340,6 @@ CNode::CNode(SOCKET hSocketIn, const CAddress &addrIn, const std::string &addrNa
     nXthinBloomfilterSize = 0;
     addrFromPort = 0;
 
-    // graphene
-    gr_shorttxidk0 = 0;
-    gr_shorttxidk1 = 0;
-
     // compact blocks
     shorttxidk0 = 0;
     shorttxidk1 = 0;

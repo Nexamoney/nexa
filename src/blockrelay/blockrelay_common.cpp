@@ -4,6 +4,8 @@
 
 #include "blockrelay/blockrelay_common.h"
 #include "blockrelay/graphene.h"
+#include "chainparams.h"
+#include "consensus/consensus.h"
 #include "net.h"
 #include "policy/policy.h"
 #include "random.h"
@@ -314,21 +316,65 @@ void ThinTypeRelay::ClearAllBlocksInFlight(NodeId id)
     }
 }
 
+// The bytes a kept graphene block holds: its serialized size and its list of transaction hashes
+static uint64_t SentGrapheneBlockBytes(const CGrapheneBlock &grapheneBlock)
+{
+    return grapheneBlock.GetSize() + grapheneBlock.vTxHashes256.size() * sizeof(uint256);
+}
+
+size_t ThinTypeRelay::MaxGrapheneSentBlocks() const { return 2 * Params().GetConsensus().tailstorm_k; }
+// The most bytes of sent graphene blocks kept for one peer. It follows the largest block the chain allows and
+// is never less than 10 MB.
+uint64_t ThinTypeRelay::MaxGrapheneSentBlockBytes() const
+{
+    static const uint64_t MIN_GRAPHENE_SENT_BLOCK_BYTES = 10 * 1000 * 1000;
+    return std::max(MIN_GRAPHENE_SENT_BLOCK_BYTES, 5 * nLargestNextMaxBlockSize.load());
+}
 void ThinTypeRelay::SetSentGrapheneBlocks(NodeId id, CGrapheneBlock &grapheneBlock)
 {
     LOCK(cs_graphene_sender);
-    mapGrapheneSentBlocks[id] = std::make_shared<CGrapheneBlock>(grapheneBlock);
+    auto &sent = mapGrapheneSentBlocks[id];
+    sent.push_back(std::make_shared<CGrapheneBlock>(grapheneBlock));
+
+    // The oldest copies are dropped to stay within the limits on count and on bytes. The newest is always kept,
+    // so a request about the block just sent can be answered.
+    uint64_t nBytes = 0;
+    for (const auto &kept : sent)
+        nBytes += SentGrapheneBlockBytes(*kept);
+    while (sent.size() > 1 && (sent.size() > MaxGrapheneSentBlocks() || nBytes > MaxGrapheneSentBlockBytes()))
+    {
+        nBytes -= SentGrapheneBlockBytes(*sent.front());
+        sent.pop_front();
+    }
 }
 
-std::shared_ptr<CGrapheneBlock> ThinTypeRelay::GetSentGrapheneBlocks(NodeId id)
+uint64_t ThinTypeRelay::GetSentGrapheneBlockBytes(NodeId id)
+{
+    LOCK(cs_graphene_sender);
+    uint64_t nBytes = 0;
+    auto it = mapGrapheneSentBlocks.find(id);
+    if (it != mapGrapheneSentBlocks.end())
+    {
+        for (const auto &kept : it->second)
+            nBytes += SentGrapheneBlockBytes(*kept);
+    }
+    return nBytes;
+}
+
+std::shared_ptr<CGrapheneBlock> ThinTypeRelay::GetSentGrapheneBlocks(NodeId id, const uint256 &hash)
 {
     LOCK(cs_graphene_sender);
 
     auto it = mapGrapheneSentBlocks.find(id);
     if (it != mapGrapheneSentBlocks.end())
-        return it->second;
-    else
-        return std::shared_ptr<CGrapheneBlock>();
+    {
+        for (const auto &sent : it->second)
+        {
+            if (sent->header.GetHash() == hash)
+                return sent;
+        }
+    }
+    return std::shared_ptr<CGrapheneBlock>();
 }
 
 void ThinTypeRelay::ClearSentGrapheneBlocks(NodeId id)

@@ -99,8 +99,8 @@ void CGrapheneBlock::AddNewTransactions(std::vector<CTransaction> vMissingTx, CN
     size_t idx = 0;
     for (const CTransaction &tx : vMissingTx)
     {
-        mapMissingTx[GetShortID(pfrom->gr_shorttxidk0.load(), pfrom->gr_shorttxidk1.load(), tx.GetId(),
-            NegotiateGrapheneVersion(pfrom))] = MakeTransactionRef(tx);
+        mapMissingTx[GetShortID(shorttxidk0, shorttxidk1, tx.GetId(), NegotiateGrapheneVersion(pfrom))] =
+            MakeTransactionRef(tx);
 
         const uint256 &hash = tx.GetId();
 
@@ -264,6 +264,9 @@ bool CGrapheneBlockTx::HandleMessage(CDataStream &vRecv, CNode *pfrom)
     std::map<uint64_t, CTransactionRef> mapPartialTxHash;
     grapheneBlock->FillTxMapFromPools(mapPartialTxHash);
 
+    // Add the transactions found when the block's hashes were resolved, which can have left the pools since
+    mapPartialTxHash.insert(grapheneBlock->mapResolvedTx.begin(), grapheneBlock->mapResolvedTx.end());
+
     // Add full transactions included in the block
     for (auto &tx : grapheneBlock->vAdditionalTxs)
     {
@@ -320,10 +323,33 @@ bool CRequestGrapheneBlockTx::HandleMessage(CDataStream &vRecv, CNode *pfrom)
 
     LOG(GRAPHENE, "Received get_grblocktx for %s peer=%s\n", blkHash.ToString(), pfrom->GetLogName());
 
+    // This node sent the requester a graphene block for this hash, and the requester asks by short id for the
+    // transactions it could not find. Its short ids are made with the keys of that graphene block, so the keys
+    // are taken from the copy kept when the block was sent.
+    std::shared_ptr<CGrapheneBlock> sent = thinrelay.GetSentGrapheneBlocks(pfrom->GetId(), blkHash);
+    if (!sent)
+    {
+        // The copy is no longer kept, so the requester is sent the block itself.
+        ConstCBlockRef pblock;
+        if (!tailstormForest.Find(blkHash, pblock))
+        {
+            CBlockIndex *hdr = LookupBlockIndex(blkHash);
+            if (hdr)
+                pblock = ReadBlockFromDisk(hdr, Params().GetConsensus());
+        }
+        if (!pblock)
+            return error("Sender does not have block for requested hash");
+
+        pfrom->PushMessage(NetMsgType::BLOCK, *pblock);
+        LOG(GRAPHENE, "Sent regular block %s instead of graphene transactions => peer: %s\n", blkHash.ToString(),
+            pfrom->GetLogName());
+        return true;
+    }
+
     try
     {
-        std::vector<CTransaction> vTx =
-            TransactionsFromBlockByCheapHash(grapheneRequestBlockTx.setCheapHashesToRequest, blkHash, pfrom);
+        std::vector<CTransaction> vTx = TransactionsFromBlockByCheapHash(
+            grapheneRequestBlockTx.setCheapHashesToRequest, blkHash, pfrom, sent->shorttxidk0, sent->shorttxidk1);
         CGrapheneBlockTx grapheneBlockTx(grapheneRequestBlockTx.blockhash, vTx);
         pfrom->PushMessage(NetMsgType::GRAPHENETX, grapheneBlockTx);
         pfrom->txsSent += vTx.size();
@@ -371,6 +397,16 @@ bool CGrapheneBlock::HandleMessage(CDataStream &vRecv,
         {
             return error("%s %s from peer %s but was unrequested\n", strCommand, tmp.header.GetHash().ToString(),
                 pfrom->GetLogName());
+        }
+        // A second graphene block for a block already being rebuilt from this peer is ignored. Its short id keys
+        // differ, and the missing transactions are requested with the keys of the first.
+        std::shared_ptr<CBlockThinRelay> rebuilding = thinrelay.GetBlockToReconstruct(pfrom, tmp.header.GetHash());
+        if (rebuilding && rebuilding->grapheneblock &&
+            rebuilding->grapheneblock->header.GetHash() == tmp.header.GetHash())
+        {
+            LOG(GRAPHENE, "Ignoring %s %s from peer %s, already rebuilding this block\n", strCommand,
+                tmp.header.GetHash().ToString(), pfrom->GetLogName());
+            return true;
         }
         pblock = thinrelay.SetBlockToReconstruct(pfrom, tmp.header.GetHash());
     }
@@ -545,6 +581,7 @@ std::set<uint64_t> CGrapheneBlock::UpdateResolvedTxsAndIdentifyMissing(
             const auto repeat = std::find(vTxHashes256.begin(), vTxHashes256.end(), elem->second->GetId());
             if (repeat == vTxHashes256.end())
                 vTxHashes256.push_back(elem->second->GetId());
+            mapResolvedTx[cheapHash] = elem->second;
         }
         else
         {
@@ -573,8 +610,6 @@ bool CGrapheneBlock::process(CNode *pfrom, std::string strCommand, std::shared_p
     }
 
     *((CBlockHeader *)(pblock.get())) = header;
-    pfrom->gr_shorttxidk0.store(shorttxidk0);
-    pfrom->gr_shorttxidk1.store(shorttxidk1);
 
     // Create a map of all 8 bytes tx hashes pointing to their full tx hash counterpart
     bool fRequestFailureRecovery = false;
@@ -786,14 +821,15 @@ static bool ReconstructBlock(CNode *pfrom,
         toVerify.insert(kv.second->GetId());
     }
 
-    // Locate each transaction in pre-populated mapTxFromPools.
+    // Locate each transaction in pre-populated mapTxFromPools. The map is keyed with the short id keys of this
+    // graphene block.
     int idx = -1;
     CTransactionRef ptx = nullptr;
     for (const uint256 &hash : grapheneBlock->vTxHashes256)
     {
         idx++;
-        uint64_t nShortId = GetShortID(
-            pfrom->gr_shorttxidk0.load(), pfrom->gr_shorttxidk1.load(), hash, NegotiateGrapheneVersion(pfrom));
+        uint64_t nShortId =
+            GetShortID(grapheneBlock->shorttxidk0, grapheneBlock->shorttxidk1, hash, NegotiateGrapheneVersion(pfrom));
         const auto iter = mapTxFromPools.find(nShortId);
 
         if ((iter != mapTxFromPools.end()) && (iter->second != nullptr))
@@ -1311,6 +1347,19 @@ void SendGrapheneBlock(ConstCBlockRef pblock,
     {
         try
         {
+            // A block this peer was already sent as graphene is sent again as the same graphene block. The peer
+            // makes its short ids with the keys of the copy it rebuilds from, so every copy must match the one kept.
+            std::shared_ptr<CGrapheneBlock> kept = thinrelay.GetSentGrapheneBlocks(pfrom->GetId(), pblock->GetHash());
+            if (kept)
+            {
+                graphenedata.UpdateOutBound(kept->GetSize(), pblock->GetBlockSize());
+                pfrom->PushMessageWithCookie(NetMsgType::GRAPHENEBLOCK, msgCookie | 0xFFFF, *kept);
+                LOG(GRAPHENE, "Sent the kept graphene block %s again => peer: %s\n", pblock->GetHash().ToString(),
+                    pfrom->GetLogName());
+                pfrom->blocksSent += 1;
+                return;
+            }
+
             uint64_t nSenderMempoolPlusBlock =
                 GetGrapheneMempoolInfo().nTx + pblock->vtx.size() - 1; // exclude coinbase
 
@@ -1320,8 +1369,6 @@ void SendGrapheneBlock(ConstCBlockRef pblock,
             LOG(GRAPHENE, "Block %s to peer %s using Graphene version %d\n", grapheneBlock.header.GetHash().ToString(),
                 pfrom->GetLogName(), grapheneBlock.version);
 
-            pfrom->gr_shorttxidk0.store(grapheneBlock.shorttxidk0);
-            pfrom->gr_shorttxidk1.store(grapheneBlock.shorttxidk1);
             uint64_t nSizeBlock = pblock->GetBlockSize();
             uint64_t nSizeGrapheneBlock = grapheneBlock.GetSize();
 
@@ -1465,17 +1512,32 @@ bool HandleGrapheneBlockRecoveryRequest(CDataStream &vRecv,
     recoveryRequest.nSenderFilterPositives =
         std::min<uint64_t>(recoveryRequest.nSenderFilterPositives, LARGE_MEM_POOL_SIZE);
 
-    std::shared_ptr<CGrapheneBlock> grapheneBlock = thinrelay.GetSentGrapheneBlocks(pfrom->GetId());
+    std::shared_ptr<CGrapheneBlock> grapheneBlock =
+        thinrelay.GetSentGrapheneBlocks(pfrom->GetId(), recoveryRequest.blockhash);
     if (!grapheneBlock)
-        return error("No block available to reconstruct for get_grrec");
+    {
+        // The graphene data sent for this block is no longer kept, so the peer is sent the block itself.
+        ConstCBlockRef pblock;
+        if (!tailstormForest.Find(recoveryRequest.blockhash, pblock))
+        {
+            CBlockIndex *hdr = LookupBlockIndex(recoveryRequest.blockhash);
+            if (hdr)
+                pblock = ReadBlockFromDisk(hdr, chainparams.GetConsensus());
+        }
+        if (!pblock)
+            return error("Sender does not have block for requested hash");
 
-    // We had a block stored but it was the wrong one
-    if (grapheneBlock->header.GetHash() != recoveryRequest.blockhash)
-        return error("Sender does not have block for requested hash");
+        pfrom->PushMessageWithCookie(NetMsgType::BLOCK, msgCookie | 0xFFFF, *pblock);
+        LOG(GRAPHENE, "Sent regular block %s instead of graphene recovery => peer: %s\n",
+            recoveryRequest.blockhash.ToString(), pfrom->GetLogName());
+        return true;
+    }
 
     CGrapheneReceiverRecover recoveryResponse = CGrapheneReceiverRecover(
         *recoveryRequest.pReceiverFilter, *grapheneBlock, recoveryRequest.nSenderFilterPositives, pfrom);
     pfrom->PushMessageWithCookie(NetMsgType::GRAPHENE_RECOVERY, msgCookie | 0xFFFF, recoveryResponse);
+    LOG(GRAPHENE, "Sent graphene recovery for block %s with %d transactions => peer: %s\n",
+        recoveryRequest.blockhash.ToString(), recoveryResponse.vMissingTxs.size(), pfrom->GetLogName());
 
     return true;
 }
@@ -1645,7 +1707,9 @@ CGrapheneReceiverRecover::CGrapheneReceiverRecover(CVariableFastFilter &receiver
     pRevisedIblt = std::make_shared<CIblt>(grapheneBlock.pGrapheneSet->FailureRecoveryIblt(vAllCheapHashes, nItems,
         nSenderFilterPositiveItems, nReceiverUniverseItems, FAILURE_RECOVERY_SUCCESS_RATE, grapheneBlock.fpr,
         grapheneSetVersion, (uint32_t)grapheneBlock.shorttxidk0));
-    std::vector<CTransaction> vTx = TransactionsFromBlockByCheapHash(vMissingCheapHashes, blockhash, pfrom);
+    // The requester's short ids are made with the keys of this graphene block
+    std::vector<CTransaction> vTx = TransactionsFromBlockByCheapHash(
+        vMissingCheapHashes, blockhash, pfrom, grapheneBlock.shorttxidk0, grapheneBlock.shorttxidk1);
     std::copy(vTx.begin(), vTx.end(), back_inserter(vMissingTxs));
 
     graphenedata.UpdateIblt(::GetSerializeSize(*pRevisedIblt, SER_NETWORK, PROTOCOL_VERSION));
@@ -1744,7 +1808,9 @@ void RequestFailoverBlock(CNode *pfrom, std::shared_ptr<CBlockThinRelay> pblock)
 
 std::vector<CTransaction> TransactionsFromBlockByCheapHash(std::set<uint64_t> &vCheapHashes,
     uint256 blockhash,
-    CNode *pfrom)
+    CNode *pfrom,
+    uint64_t shorttxidk0,
+    uint64_t shorttxidk1)
 {
     std::vector<CTransaction> vTx;
     const Consensus::Params &consensusParams = Params().GetConsensus();
@@ -1771,8 +1837,7 @@ std::vector<CTransaction> TransactionsFromBlockByCheapHash(std::set<uint64_t> &v
     {
         for (auto &tx : pblock->vtx)
         {
-            uint64_t cheapHash = GetShortID(pfrom->gr_shorttxidk0.load(), pfrom->gr_shorttxidk1.load(), tx->GetId(),
-                NegotiateGrapheneVersion(pfrom));
+            uint64_t cheapHash = GetShortID(shorttxidk0, shorttxidk1, tx->GetId(), NegotiateGrapheneVersion(pfrom));
 
             if (vCheapHashes.count(cheapHash))
                 vTx.push_back(*tx);

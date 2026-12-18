@@ -75,6 +75,9 @@ public:
     // memory only
     std::vector<uint256> vTxHashes256; // List of all 256 bit transaction hashes in the block
     std::map<uint64_t, CTransactionRef> mapMissingTx; // Map of transactions that were re-requested
+    // Transactions found in the pools when the block's hashes are resolved, by short id. They are held here
+    // because a block that connects before the rebuild removes them from the pools.
+    std::map<uint64_t, CTransactionRef> mapResolvedTx;
     std::vector<CTransactionRef> vAdditionalTxs; // vector of transactions receiver probably does not have
     std::set<CTransactionRef> vRecoveredTxs; // set of transactions collected during failure recovery
     bool fRecoveryRequested = false; // a failure recovery request is waiting for its response
@@ -512,10 +515,12 @@ void RequestFailureRecovery(CNode *pfrom,
     std::shared_ptr<CGrapheneBlock> pblock,
     std::vector<uint256> vSenderFilterPositiveHahses);
 void RequestFailoverBlock(CNode *pfrom, std::shared_ptr<CBlockThinRelay> pblock);
-// Load subset of transactions from block according to cheap hashes
+// Load subset of transactions from block according to cheap hashes made with the given short id keys
 std::vector<CTransaction> TransactionsFromBlockByCheapHash(std::set<uint64_t> &vCheapHashes,
     uint256 blockhash,
-    CNode *pfrom);
+    CNode *pfrom,
+    uint64_t shorttxidk0,
+    uint64_t shorttxidk1);
 // Generate cheap hash from seeds using SipHash
 uint64_t GetShortID(uint64_t shorttxidk0, uint64_t shorttxidk1, const uint256 &txhash, uint64_t grapheneVersion);
 // This method decides on the value of computeOptimized depending on what modes are supported
