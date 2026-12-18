@@ -439,7 +439,17 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_nexa_libnexakotlin_Native_block
 
     CDataStream dataStrm((char *)data, (char *)data + len, SER_NETWORK, PROTOCOL_VERSION);
     CBlockHeader blkHeader;
-    dataStrm >> blkHeader;
+    try
+    {
+        dataStrm >> blkHeader;
+    }
+    catch (const std::exception &)
+    {
+        env->ReleaseByteArrayElements(arg, data, JNI_ABORT);
+        env->ReleaseByteArrayElements(bArray, dest, JNI_ABORT);
+        triggerLibNexaException(env, "cannot deserialize block header");
+        return nullptr;
+    }
 
     uint256 hash = blkHeader.GetHash();
     memcpy(dest, hash.begin(), 256 / 8);
@@ -818,7 +828,16 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_nexa_libnexakotlin_Native_verifyB
 
     CDataStream dataStrm((char *)data, (char *)data + len, SER_NETWORK, PROTOCOL_VERSION);
     CBlockHeader blkHeader;
-    dataStrm >> blkHeader;
+    try
+    {
+        dataStrm >> blkHeader;
+    }
+    catch (const std::exception &)
+    {
+        // A header that cannot be decoded is not a valid header
+        env->ReleaseByteArrayElements(arg, data, JNI_ABORT);
+        return false;
+    }
 
     CValidationState state;
     bool result = CheckBlockHeader(cp->GetConsensus(), blkHeader, state, true);
