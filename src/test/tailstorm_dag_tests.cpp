@@ -4270,4 +4270,207 @@ BOOST_AUTO_TEST_CASE(dag_request_is_answered_for_the_tip_and_the_summary_before_
                                          << setExpected.size());
 }
 
+// The forest picks a reorg target by the work of the summary and the subblocks built on it, and has the
+// target connected. The reorg ends on that target even when another chain has more summary chain work.
+// With fForestSelects the forest picks the target itself, otherwise the target is handed to activation.
+static void ForestReorgConnectsItsTarget(const bool fForestSelects)
+{
+    // T1 and S are rival summaries on R that prove the same subblocks, and T1 is the tip.
+    // R0 --> R --> T1
+    //        R --> S
+    const uint32_t tailstormK = Params().GetConsensus().tailstorm_k;
+    BOOST_REQUIRE(tailstormK >= 3);
+    const bool originalTailstormEnabled = fTailstormEnabled.load();
+    const bool originalTemplateRecalc = forceTemplateRecalc.load();
+    const uint64_t originalForkTime = nMiningForkTime;
+    bool originalSyncComplete = IsInitialSyncComplete();
+    BOOST_SCOPE_EXIT(originalTailstormEnabled, originalTemplateRecalc, originalForkTime, originalSyncComplete)
+    {
+        tailstormForest.setSanityCheck(0.0);
+        fTailstormEnabled.store(originalTailstormEnabled);
+        forceTemplateRecalc.store(originalTemplateRecalc);
+        nMiningForkTime = originalForkTime;
+        IsInitialSyncCompleteInit(&originalSyncComplete);
+    }
+    BOOST_SCOPE_EXIT_END
+
+    // Use the real chain and coins view so summaries are validated and connected.
+    tailstormForest.SetBackend(pcoinsTip);
+    fTailstormEnabled.store(false);
+    auto initialTemplate = BlockAssembler(Params()).CreateNewBlock(CScript() << OP_RETURN);
+    CBlockRef initialBlock = initialTemplate->block;
+    initialBlock->nonce.resize(4);
+    initialBlock->UpdateHeader();
+    BOOST_REQUIRE(MineBlock(*initialBlock, 100000, Params().GetConsensus()));
+    CValidationState initialState;
+    const bool initialAccepted =
+        ProcessSummaryBlock(initialState, Params(), nullptr, initialBlock, true, nullptr, SINGLE_THREADED);
+    BOOST_REQUIRE_MESSAGE(initialAccepted, initialState.GetLogString());
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == initialBlock->GetHash());
+    CBlockIndex *previousRoot = chainActive.Tip();
+
+    nMiningForkTime = 1;
+    fTailstormEnabled.store(true);
+    bool synced = true;
+    IsInitialSyncCompleteInit(&synced);
+
+    auto makeSubblock = [&](const CBlockIndex &root, const std::vector<CTreeNodeRef> &parents, unsigned char tag)
+    {
+        CBlockRef block = std::make_shared<CBlock>(*MakeTestSubblock(root, parents, tag));
+        CMutableTransaction coinbase(*block->vtx[0]);
+        coinbase.vout[0].scriptPubKey << std::vector<uint8_t>(100, tag);
+        block->vtx[0] = MakeTransactionRef(coinbase);
+        block->nonce = {tag, 0, 0, 0};
+        block->UpdateHeader();
+        BOOST_REQUIRE(MineBlock(*block, 100000, Params().GetConsensus()));
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(CheckBlock(Params().GetConsensus(), block, state), state.GetLogString());
+        return ConstCBlockRef(block);
+    };
+    auto makeSummary = [&](CBlockIndex &root, std::vector<CTreeNodeRef> nodes, unsigned char tag)
+    {
+        CBlockRef block = std::make_shared<CBlock>(MakeTestSummaryHeader(root.GetBlockHash(), root.height() + 1,
+            root.chainWork(), tag, GenerateMinerData(tailstormK, nodes, root.pprev->GetBlockHash())));
+        block->nTime = root.GetBlockTime() + 1;
+        block->hashAncestor = root.GetChildsConsensusAncestor()->GetBlockHash();
+        block->nBits = GetNextWorkRequired(&root, block.get(), Params().GetConsensus());
+        block->chainWork = ArithToUint256(root.chainWork() + block->GetBlockWork());
+        const CAmount reward = GetBlockSubsidy(block->height, Params().GetConsensus());
+        const auto scores = GetDagScores(nodes);
+        uint32_t totalScore = tailstormK - 1;
+        for (const auto &entry : scores)
+            totalScore += entry.second;
+        CMutableTransaction coinbase;
+        CAmount paid = 0;
+        for (const auto &entry : scores)
+        {
+            const CAmount amount = reward * entry.second / totalScore;
+            coinbase.vout.emplace_back(amount, entry.first->subblock->vtx[0]->vout[0].scriptPubKey);
+            paid += amount;
+        }
+        coinbase.vout.emplace_back(reward - paid, CScript() << OP_RETURN << tag);
+        coinbase.vout.emplace_back(0, CScript() << OP_RETURN << block->height << std::vector<uint8_t>(100, tag));
+        block->vtx.push_back(MakeTransactionRef(coinbase));
+        block->nonce = {tag, 0, 0, 0};
+        block->UpdateHeader();
+        BOOST_REQUIRE(MineBlock(*block, 100000, Params().GetConsensus()));
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(CheckBlock(Params().GetConsensus(), block, state), state.GetLogString());
+        const bool contextual = ContextualCheckBlock(block, state, &root);
+        BOOST_REQUIRE_MESSAGE(contextual, state.GetLogString());
+        BOOST_REQUIRE(ValidateSummaryBlockCoinbase(reward, block, nodes));
+        return ConstCBlockRef(block);
+    };
+
+    // R closes the epoch rooted at R0 and becomes the tip.
+    std::vector<CTreeNodeRef> previousNodes;
+    for (uint32_t i = 0; i < tailstormK - 1; ++i)
+    {
+        const auto parents =
+            previousNodes.empty() ? std::vector<CTreeNodeRef>{} : std::vector<CTreeNodeRef>{previousNodes.back()};
+        ConstCBlockRef block = makeSubblock(*previousRoot, parents, 170 + i);
+        AcceptSubblock(block);
+        std::vector<CTreeNodeRef> dag;
+        BOOST_REQUIRE(tailstormForest.GetFullDagFor(previousRoot->GetBlockHash(), dag));
+        previousNodes.push_back(FindTestNode(dag, block->GetHash()));
+        BOOST_REQUIRE(previousNodes.back());
+    }
+    ConstCBlockRef rootBlock = makeSummary(*previousRoot, previousNodes, 181);
+    CValidationState rootState;
+    const bool rootAccepted =
+        ProcessSummaryBlock(rootState, Params(), nullptr, rootBlock, true, nullptr, SINGLE_THREADED);
+    BOOST_REQUIRE_MESSAGE(rootAccepted, rootState.GetLogString());
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == rootBlock->GetHash());
+    CBlockIndex *rootIndex = chainActive.Tip();
+
+    // T1 arrives first and becomes the tip. S arrives second with the same work, so it is stored.
+    for (uint32_t i = 0; i < tailstormK - 1; ++i)
+        AcceptSubblock(makeSubblock(*rootIndex, {}, 190 + i));
+    std::vector<CTreeNodeRef> rootNodes;
+    BOOST_REQUIRE(tailstormForest.GetFullDagFor(rootBlock->GetHash(), rootNodes));
+    BOOST_REQUIRE_EQUAL(rootNodes.size(), tailstormK - 1);
+    ConstCBlockRef tipBlock = makeSummary(*rootIndex, rootNodes, 200);
+    ConstCBlockRef rival = makeSummary(*rootIndex, rootNodes, 201);
+    CValidationState tipState;
+    const bool tipAccepted =
+        ProcessSummaryBlock(tipState, Params(), nullptr, tipBlock, true, nullptr, SINGLE_THREADED);
+    BOOST_REQUIRE_MESSAGE(tipAccepted, tipState.GetLogString());
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == tipBlock->GetHash());
+    CBlockIndex *tipIndex = chainActive.Tip();
+    CValidationState rivalState;
+    ProcessSummaryBlock(rivalState, Params(), nullptr, rival, true, nullptr, SINGLE_THREADED);
+    BOOST_REQUIRE_MESSAGE(rivalState.IsValid(), rivalState.GetLogString());
+    BOOST_REQUIRE(chainActive.Tip() == tipIndex);
+    CBlockIndex *rivalIndex = LookupBlockIndex(rival->GetHash());
+    BOOST_REQUIRE(rivalIndex);
+
+    if (fForestSelects)
+    {
+        // Subblocks are added on S without a reorg check, then S2 is built on S. S2 has more summary chain
+        // work than S and is stored without being connected, as only the forest starts a reorg.
+        // R0 --> R --> T1
+        //        R --> S --> S2
+        for (uint32_t i = 0; i < tailstormK - 1; ++i)
+            BOOST_REQUIRE(tailstormForest.Insert(makeSubblock(*rivalIndex, {}, 210 + i)));
+        std::vector<CTreeNodeRef> rivalNodes;
+        BOOST_REQUIRE(tailstormForest.GetFullDagFor(rival->GetHash(), rivalNodes));
+        BOOST_REQUIRE_EQUAL(rivalNodes.size(), tailstormK - 1);
+        ConstCBlockRef rivalNext = makeSummary(*rivalIndex, rivalNodes, 220);
+        CValidationState rivalNextState;
+        ProcessSummaryBlock(rivalNextState, Params(), nullptr, rivalNext, true, nullptr, SINGLE_THREADED);
+        BOOST_REQUIRE_MESSAGE(rivalNextState.IsValid(), rivalNextState.GetLogString());
+        CBlockIndex *rivalNextIndex = LookupBlockIndex(rivalNext->GetHash());
+        BOOST_REQUIRE(rivalNextIndex);
+        BOOST_REQUIRE(rivalNextIndex->chainWork() > rivalIndex->chainWork());
+        BOOST_REQUIRE(chainActive.Tip() == tipIndex);
+
+        // The forest picks S for the subblocks built on it, and the tip and the coins follow
+        tailstormForest.CheckForReorg();
+        BOOST_CHECK_MESSAGE(chainActive.Tip() == rivalIndex,
+            "reorg selected by the forest left the tip at height "
+                << chainActive.Tip()->height() << " and not on its target at height " << rivalIndex->height());
+        BOOST_CHECK(pcoinsTip->GetBestBlock() == rival->GetHash());
+
+        // A second check keeps the same tip
+        tailstormForest.CheckForReorg();
+        BOOST_CHECK(chainActive.Tip() == rivalIndex);
+        BOOST_CHECK(pcoinsTip->GetBestBlock() == rival->GetHash());
+        return;
+    }
+
+    // T2 extends T1 and becomes the tip, so the chain through T1 has more summary chain work than S.
+    // R0 --> R --> T1 --> T2
+    //        R --> S
+    for (uint32_t i = 0; i < tailstormK - 1; ++i)
+        AcceptSubblock(makeSubblock(*tipIndex, {}, 210 + i));
+    std::vector<CTreeNodeRef> tipNodes;
+    BOOST_REQUIRE(tailstormForest.GetFullDagFor(tipBlock->GetHash(), tipNodes));
+    BOOST_REQUIRE_EQUAL(tipNodes.size(), tailstormK - 1);
+    ConstCBlockRef nextBlock = makeSummary(*tipIndex, tipNodes, 220);
+    CValidationState nextState;
+    const bool nextAccepted =
+        ProcessSummaryBlock(nextState, Params(), nullptr, nextBlock, true, nullptr, SINGLE_THREADED);
+    BOOST_REQUIRE_MESSAGE(nextAccepted, nextState.GetLogString());
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == nextBlock->GetHash());
+    BOOST_REQUIRE(chainActive.Tip()->chainWork() > rivalIndex->chainWork());
+
+    // The reorg to S, as the forest starts it
+    {
+        LOCK(cs_main);
+        TxAdmissionPause pause;
+        CValidationState state;
+        const bool activated =
+            ActivateBestChainSummaryBlocks(state, Params(), rivalIndex, nullptr, SINGLE_THREADED, true);
+        BOOST_CHECK_MESSAGE(activated, "reorg directed by the forest did not complete: " << state.GetLogString());
+    }
+
+    BOOST_CHECK_MESSAGE(chainActive.Tip() == rivalIndex,
+        "reorg directed by the forest disconnected the tip and stopped at height "
+            << chainActive.Tip()->height() << " without connecting its target at height " << rivalIndex->height());
+}
+
+BOOST_AUTO_TEST_CASE(reorg_directed_by_the_forest_connects_its_target) { ForestReorgConnectsItsTarget(false); }
+
+BOOST_AUTO_TEST_CASE(reorg_selected_by_the_forest_connects_its_target) { ForestReorgConnectsItsTarget(true); }
+
 BOOST_AUTO_TEST_SUITE_END()
