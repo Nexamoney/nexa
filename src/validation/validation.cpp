@@ -4307,18 +4307,21 @@ bool ActivateBestChainSummaryBlocks(CValidationState &state,
             state = CValidationState();
 
             CBlockIndex *pindexConnect = *i;
-            // Check if the best chain has changed while we were disconnecting or processing blocks.
-            // If so then we need to return and continue processing the newer chain.
-            pindexNewMostWork = FindMostWorkChain();
-            if (!pindexMostWork || !pindexNewMostWork)
-                return false;
-
-            if (pindexNewMostWork->chainWork() > pindexMostWork->chainWork())
+            // A reorg directed by the forest always connects the forest's target. Any other activation stops here
+            // when a chain with more work has appeared, so that chain is processed instead.
+            if (!fDag)
             {
-                LOG(PARALLEL, "Returning because chain work has changed while connecting blocks\n");
-                LOG(PARALLEL, "New most work: %s\nWas working on:", pindexNewMostWork->ToString(),
-                    pindexMostWork->ToString());
-                return true;
+                pindexNewMostWork = FindMostWorkChain();
+                if (!pindexMostWork || !pindexNewMostWork)
+                    return false;
+
+                if (pindexNewMostWork->chainWork() > pindexMostWork->chainWork())
+                {
+                    LOG(PARALLEL, "Returning because chain work has changed while connecting blocks\n");
+                    LOG(PARALLEL, "New most work: %s\nWas working on:", pindexNewMostWork->ToString(),
+                        pindexMostWork->ToString());
+                    return true;
+                }
             }
             if (!ConnectTip(state, chainparams, pindexConnect,
                     pindexConnect == pindexMostWork && fBlock ? pblock : nullptr, fParallel))
@@ -4385,7 +4388,9 @@ bool ActivateBestChainSummaryBlocks(CValidationState &state,
             uiInterface.NotifyBlockTip(IsInitialBlockDownload(), pindexNewTip, false);
         }
 
-        if (fContinue)
+        // A reorg directed by the forest ends on the forest's target. Any other activation moves on to the chain
+        // with the most work.
+        if (fContinue && !fDag)
         {
             pindexMostWork = FindMostWorkChain();
             if (!pindexMostWork)
