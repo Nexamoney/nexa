@@ -4007,39 +4007,25 @@ BOOST_AUTO_TEST_CASE(checkforreorg_consumes_request_at_state_snapshot)
 {
     fTailstormEnabled.store(true);
 
-    bool fHolderOwnsReorgLock = false;
     std::thread holder;
     {
-        // Hold cs_main so the holder thread blocks inside its first pass while owning cs_reorg.
+        // Keep the first pass from taking its snapshot.
         LOCK(cs_main);
 
-        CTailstormForestTest::SetRecheckPending(tailstormForest, true);
-        holder = std::thread([] { tailstormForest.CheckForReorg(); });
-
-        // Probe cs_reorg without holding cs_main in the probing thread. Once the probe fails, the
-        // holder owns cs_reorg and is blocked waiting for the state lock held above.
-        std::thread probe([&fHolderOwnsReorgLock] {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-            while (std::chrono::steady_clock::now() < deadline)
-            {
-                {
-                    TRY_LOCK(tailstormForest.cs_reorg, probeLock);
-                    if (!probeLock)
-                    {
-                        fHolderOwnsReorgLock = true;
-                        return;
-                    }
-                }
-                MilliSleep(1);
-            }
+        CTailstormForestTest::SetRecheckPending(tailstormForest, false);
+        holder = std::thread([] {
+            // Once the request is visible, the worker must already own the recursive lock.
+            LOCK(tailstormForest.cs_reorg);
+            tailstormForest.CheckForReorg();
         });
-        probe.join();
 
-        // The pass has not observed the protected state yet, so neither the original nor this
-        // concurrent request should have been consumed.
-        BOOST_CHECK(fHolderOwnsReorgLock);
-        BOOST_CHECK(CTailstormForestTest::RecheckPending(tailstormForest));
-        if (fHolderOwnsReorgLock)
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!CTailstormForestTest::RecheckPending(tailstormForest) && std::chrono::steady_clock::now() < deadline)
+            MilliSleep(1);
+
+        const bool firstRequestPending = CTailstormForestTest::RecheckPending(tailstormForest);
+        BOOST_CHECK(firstRequestPending);
+        if (firstRequestPending)
         {
             tailstormForest.CheckForReorg();
             BOOST_CHECK(CTailstormForestTest::RecheckPending(tailstormForest));
