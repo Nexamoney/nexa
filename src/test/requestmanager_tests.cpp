@@ -10,6 +10,7 @@
 #include "daa.h"
 #include "dosman.h"
 #include "main.h"
+#include "miner.h"
 #include "net.h"
 #include "pow.h"
 #include "primitives/block.h"
@@ -30,6 +31,7 @@
 #include "version.h"
 
 #include "test/test_nexa.h"
+#include "test/testutil.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2162,6 +2164,455 @@ BOOST_FIXTURE_TEST_CASE(block_request_to_a_busy_peer_is_retried_within_the_allow
     SetBoolArg("-use-grapheneblocks", fGraphene);
     SetBoolArg("-use-thinblocks", fThin);
     SetBoolArg("-use-compactblocks", fCompact);
+}
+
+// Takes the messages queued for a peer and returns the one with this command, if there is one
+static bool QueuedMessage(CNode &node, const std::string &command, CSerializeData &msg)
+{
+    bool fFound = false;
+    for (auto *queue : {&node.vSendMsg, &node.vLowPrioritySendMsg})
+    {
+        CSerializeData data;
+        while (queue->pop_front(data))
+        {
+            if (data.size() < CMessageHeader::HEADER_SIZE)
+                continue;
+            std::string name(data.begin() + MESSAGE_START_SIZE, data.begin() + CMessageHeader::MESSAGE_SIZE_OFFSET);
+            name.erase(std::remove(name.begin(), name.end(), '\000'), name.end());
+            if (!fFound && name == command)
+            {
+                msg = data;
+                fFound = true;
+            }
+        }
+    }
+    return fFound;
+}
+
+// A receiver that cannot decode a graphene block asks its sender for recovery data. The sender still
+// answers for a block after sending the same peer a newer one.
+BOOST_FIXTURE_TEST_CASE(graphene_recovery_is_answered_after_a_newer_block_is_sent, RegtestRequestSetup)
+{
+    node.negotiatedGrapheneVersion = 4;
+
+    // Two blocks the node holds, sent to the same peer as graphene and stored the way SendGrapheneBlock
+    // stores them
+    std::vector<uint256> vHashes;
+    std::vector<uint256> vCoinbaseIds;
+    for (int i = 0; i < 2; i++)
+    {
+        CKey key;
+        key.MakeNewKey(true);
+        CBlockRef block = BlockAssembler(Params()).CreateNewBlock(p2pkh(key.GetPubKey().GetID()))->block;
+        block->nonce.resize(3);
+        BOOST_REQUIRE(MineBlock(*block, 1 << 23, Params().GetConsensus()));
+        CValidationState state;
+        BOOST_REQUIRE(ProcessSummaryBlock(state, Params(), nullptr, block, true, nullptr, SINGLE_THREADED));
+        BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == block->GetHash());
+        CGrapheneBlock sent(block, 5, 6, node.negotiatedGrapheneVersion, NegotiateFastFilterSupport(&node));
+        for (const auto &tx : block->vtx)
+            sent.vTxHashes256.push_back(tx->GetId());
+        thinrelay.SetSentGrapheneBlocks(node.GetId(), sent);
+        vHashes.push_back(block->GetHash());
+        vCoinbaseIds.push_back(block->vtx[0]->GetId());
+    }
+    BOOST_REQUIRE(vHashes[0] != vHashes[1]);
+
+    // The peer asks for recovery data for the newer block, then for the older block. Each reply must be for the
+    // block asked for and hold that block's coinbase, the one transaction the request's filter matches.
+    for (int i = 1; i >= 0; i--)
+    {
+        node.vSendMsg.clear();
+        node.vLowPrioritySendMsg.clear();
+        ClearPrioritySendReferences(node);
+
+        CRequestGrapheneReceiverRecover request;
+        request.pReceiverFilter = std::make_shared<CVariableFastFilter>(10, 0.001);
+        request.pReceiverFilter->insert(vCoinbaseIds[i]);
+        request.nSenderFilterPositives = 1;
+        request.blockhash = vHashes[i];
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << request;
+        BOOST_REQUIRE(HandleGrapheneBlockRecoveryRequest(ss, &node, 0, Params()));
+
+        CSerializeData reply;
+        BOOST_REQUIRE(QueuedMessage(node, NetMsgType::GRAPHENE_RECOVERY, reply));
+        CDataStream ssReply(reply.begin() + CMessageHeader::HEADER_SIZE, reply.end(), SER_NETWORK, PROTOCOL_VERSION);
+        CGrapheneReceiverRecover answer;
+        ssReply >> answer;
+        BOOST_CHECK(answer.blockhash == vHashes[i]);
+        BOOST_REQUIRE_EQUAL(answer.vMissingTxs.size(), size_t(1));
+        BOOST_CHECK(answer.vMissingTxs[0].GetId() == vCoinbaseIds[i]);
+    }
+
+    thinrelay.ClearSentGrapheneBlocks(node.GetId());
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+}
+
+// A peer that asks again for a block it was already sent as graphene is sent the same graphene block. Its short
+// ids are made with the keys of the copy it rebuilds from, so they match the one copy the sender keeps.
+BOOST_FIXTURE_TEST_CASE(graphene_block_sent_again_to_a_peer_is_the_kept_copy, RegtestRequestSetup)
+{
+    node.negotiatedGrapheneVersion = 4;
+
+    CKey key;
+    key.MakeNewKey(true);
+    CBlockRef block = BlockAssembler(Params()).CreateNewBlock(p2pkh(key.GetPubKey().GetID()))->block;
+    block->nonce.resize(3);
+    BOOST_REQUIRE(MineBlock(*block, 1 << 23, Params().GetConsensus()));
+    CValidationState state;
+    BOOST_REQUIRE(ProcessSummaryBlock(state, Params(), nullptr, block, true, nullptr, SINGLE_THREADED));
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == block->GetHash());
+
+    // The block was sent to the peer as graphene and stored the way SendGrapheneBlock stores it
+    CGrapheneBlock sent(block, 5, 6, node.negotiatedGrapheneVersion, NegotiateFastFilterSupport(&node));
+    for (const auto &tx : block->vtx)
+        sent.vTxHashes256.push_back(tx->GetId());
+    thinrelay.SetSentGrapheneBlocks(node.GetId(), sent);
+    const uint64_t nKeptBytes = thinrelay.GetSentGrapheneBlockBytes(node.GetId());
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+
+    // The peer asks for the same block again
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    if (node.fPeerWantsINV2)
+        ss << CInv2(MSG_GRAPHENEBLOCK, block->GetHash());
+    else
+        ss << CInv(MSG_GRAPHENEBLOCK, block->GetHash());
+    ss << CMemPoolInfo(5);
+    BOOST_REQUIRE(HandleGrapheneBlockRequest(ss, &node, 0, Params()));
+
+    CSerializeData reply;
+    BOOST_REQUIRE_MESSAGE(QueuedMessage(node, NetMsgType::GRAPHENEBLOCK, reply),
+        "a block already sent to the peer as graphene was not sent again as graphene");
+    CDataStream ssKept(SER_NETWORK, PROTOCOL_VERSION);
+    ssKept << sent;
+    BOOST_CHECK_MESSAGE(std::string(reply.begin() + CMessageHeader::HEADER_SIZE, reply.end()) ==
+                            std::string(ssKept.begin(), ssKept.end()),
+        "the graphene block sent again differs from the kept copy, so its short id keys differ");
+    BOOST_CHECK_EQUAL(thinrelay.GetSentGrapheneBlockBytes(node.GetId()), nKeptBytes);
+
+    thinrelay.ClearSentGrapheneBlocks(node.GetId());
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+}
+
+// The graphene blocks kept for a peer are limited in bytes as well as in number, so a peer that asks for many
+// large blocks does not make the sender hold them all. The newest is always kept.
+BOOST_FIXTURE_TEST_CASE(sent_graphene_blocks_kept_for_a_peer_are_limited_in_bytes, RegtestRequestSetup)
+{
+    node.negotiatedGrapheneVersion = 4;
+
+    CKey key;
+    key.MakeNewKey(true);
+    CBlockRef block = BlockAssembler(Params()).CreateNewBlock(p2pkh(key.GetPubKey().GetID()))->block;
+    CGrapheneBlock sent(block, 5, 6, node.negotiatedGrapheneVersion, NegotiateFastFilterSupport(&node));
+
+    // The limit follows the largest block the chain allows and is never less than 10 MB. Each copy is about a
+    // third of it, so five exceed it.
+    const uint64_t nMaxBytes = std::max<uint64_t>(10 * 1000 * 1000, 5 * nLargestNextMaxBlockSize.load());
+    sent.vTxHashes256.resize(nMaxBytes / (3 * sizeof(uint256)));
+    const uint64_t nCopyBytes = sent.GetSize() + sent.vTxHashes256.size() * sizeof(uint256);
+    BOOST_REQUIRE(nCopyBytes < nMaxBytes);
+    BOOST_REQUIRE(5 * nCopyBytes > nMaxBytes);
+
+    std::vector<uint256> vHashes;
+    for (int i = 0; i < 5; i++)
+    {
+        sent.header.hashPrevBlock = GetRandHash();
+        thinrelay.SetSentGrapheneBlocks(node.GetId(), sent);
+        vHashes.push_back(sent.header.GetHash());
+    }
+
+    BOOST_CHECK_MESSAGE(thinrelay.GetSentGrapheneBlockBytes(node.GetId()) <= nMaxBytes,
+        strprintf("%d bytes of sent graphene blocks are kept for one peer, the limit is %d",
+            thinrelay.GetSentGrapheneBlockBytes(node.GetId()), nMaxBytes));
+    BOOST_CHECK(thinrelay.GetSentGrapheneBlocks(node.GetId(), vHashes[0]) == nullptr);
+    BOOST_CHECK(thinrelay.GetSentGrapheneBlocks(node.GetId(), vHashes[4]) != nullptr);
+
+    // A single copy over the limit is still kept
+    sent.vTxHashes256.resize(1 + nMaxBytes / sizeof(uint256));
+    sent.header.hashPrevBlock = GetRandHash();
+    thinrelay.SetSentGrapheneBlocks(node.GetId(), sent);
+    BOOST_CHECK(thinrelay.GetSentGrapheneBlocks(node.GetId(), sent.header.GetHash()) != nullptr);
+    BOOST_CHECK(thinrelay.GetSentGrapheneBlocks(node.GetId(), vHashes[4]) == nullptr);
+
+    thinrelay.ClearSentGrapheneBlocks(node.GetId());
+}
+
+// A receiver that decodes a graphene block and lacks some of its transactions asks the sender for them by
+// short id. The short ids are made with the keys of that graphene block, so the sender still finds the
+// transactions after sending the same peer a newer block.
+BOOST_FIXTURE_TEST_CASE(graphene_transactions_are_sent_after_a_newer_block_is_sent, RegtestRequestSetup)
+{
+    node.negotiatedGrapheneVersion = 4;
+
+    // Two blocks the node holds, sent to the same peer as graphene and stored the way SendGrapheneBlock
+    // stores them
+    std::vector<uint256> vHashes;
+    std::vector<uint256> vCoinbaseIds;
+    for (int i = 0; i < 2; i++)
+    {
+        CKey key;
+        key.MakeNewKey(true);
+        CBlockRef block = BlockAssembler(Params()).CreateNewBlock(p2pkh(key.GetPubKey().GetID()))->block;
+        block->nonce.resize(3);
+        BOOST_REQUIRE(MineBlock(*block, 1 << 23, Params().GetConsensus()));
+        CValidationState state;
+        BOOST_REQUIRE(ProcessSummaryBlock(state, Params(), nullptr, block, true, nullptr, SINGLE_THREADED));
+        BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == block->GetHash());
+        CGrapheneBlock sent(block, 5, 6, node.negotiatedGrapheneVersion, NegotiateFastFilterSupport(&node));
+        thinrelay.SetSentGrapheneBlocks(node.GetId(), sent);
+        vHashes.push_back(block->GetHash());
+        vCoinbaseIds.push_back(block->vtx[0]->GetId());
+    }
+
+    // The transaction of either block is sent when asked for by its short id
+    for (int i = 0; i < 2; i++)
+    {
+        std::shared_ptr<CGrapheneBlock> sent = thinrelay.GetSentGrapheneBlocks(node.GetId(), vHashes[i]);
+        BOOST_REQUIRE(sent != nullptr);
+        std::set<uint64_t> setShortIds = {sent->pGrapheneSet->GetShortID(vCoinbaseIds[i])};
+        CRequestGrapheneBlockTx request(vHashes[i], setShortIds);
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << request;
+        const uint64_t nSentBefore = node.txsSent();
+        BOOST_REQUIRE(CRequestGrapheneBlockTx::HandleMessage(ss, &node));
+        BOOST_CHECK_MESSAGE(node.txsSent() == nSentBefore + 1,
+            "transaction of a graphene block was not sent after a newer block was sent to the same peer");
+    }
+
+    thinrelay.ClearSentGrapheneBlocks(node.GetId());
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+}
+
+// A receiver rebuilds a graphene block from transactions filed under short ids made with the keys of that
+// graphene block.
+BOOST_FIXTURE_TEST_CASE(graphene_block_is_rebuilt_with_its_own_short_id_keys, RegtestRequestSetup)
+{
+    node.negotiatedGrapheneVersion = 4;
+
+    CKey key;
+    key.MakeNewKey(true);
+    CBlockRef block = BlockAssembler(Params()).CreateNewBlock(p2pkh(key.GetPubKey().GetID()))->block;
+    block->nonce.resize(3);
+    BOOST_REQUIRE(MineBlock(*block, 1 << 23, Params().GetConsensus()));
+    const uint256 hash = block->GetHash();
+
+    // The graphene block as received, decoded to the one transaction of the block
+    std::shared_ptr<CBlockThinRelay> pblock = std::make_shared<CBlockThinRelay>();
+    *((CBlockHeader *)(pblock.get())) = block->GetBlockHeader();
+    pblock->grapheneblock = std::make_shared<CGrapheneBlock>(
+        block, 5, 6, node.negotiatedGrapheneVersion, NegotiateFastFilterSupport(&node));
+    std::shared_ptr<CGrapheneBlock> grapheneBlock = pblock->grapheneblock;
+    grapheneBlock->vTxHashes256 = {block->vtx[0]->GetId()};
+    std::map<uint64_t, CTransactionRef> mapTxs;
+    mapTxs[grapheneBlock->pGrapheneSet->GetShortID(block->vtx[0]->GetId())] = block->vtx[0];
+
+    CDataStream vRecv(SER_NETWORK, PROTOCOL_VERSION);
+    BOOST_CHECK_MESSAGE(
+        grapheneBlock->ValidateAndRecontructBlock(hash, pblock, mapTxs, NetMsgType::GRAPHENEBLOCK, &node, vRecv),
+        "graphene block was not rebuilt from transactions filed under its own short id keys");
+
+    // The rebuilt block is handed to validation, which holds a node reference until it is done
+    PV->WaitForAllValidationThreadsToStop();
+    while (node.GetRefCount() != 0)
+        MilliSleep(10);
+    BOOST_CHECK(chainActive.Tip()->GetBlockHash() == hash);
+
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+}
+
+// A peer can send the same block as a graphene block twice, each with its own short id keys. The missing
+// transactions are requested with the keys of the first, so the second is ignored while the block is rebuilt.
+BOOST_FIXTURE_TEST_CASE(second_graphene_block_for_a_block_being_rebuilt_is_ignored, RegtestRequestSetup)
+{
+    node.negotiatedGrapheneVersion = 4;
+
+    CKey key;
+    key.MakeNewKey(true);
+    CBlockRef block = BlockAssembler(Params()).CreateNewBlock(p2pkh(key.GetPubKey().GetID()))->block;
+    block->nonce.resize(3);
+    BOOST_REQUIRE(MineBlock(*block, 1 << 23, Params().GetConsensus()));
+    const uint256 hash = block->GetHash();
+
+    // The first graphene block, held while its missing transactions are requested
+    BOOST_REQUIRE(thinrelay.AddBlockInFlight(&node, hash, NetMsgType::GRAPHENEBLOCK));
+    std::shared_ptr<CBlockThinRelay> pblock = thinrelay.SetBlockToReconstruct(&node, hash);
+    pblock->grapheneblock = std::make_shared<CGrapheneBlock>(
+        block, 5, 6, node.negotiatedGrapheneVersion, NegotiateFastFilterSupport(&node));
+    std::shared_ptr<CGrapheneBlock> first = pblock->grapheneblock;
+
+    CGrapheneBlock second(block, 5, 6, node.negotiatedGrapheneVersion, NegotiateFastFilterSupport(&node));
+    CDataStream vRecv(SER_NETWORK, PROTOCOL_VERSION);
+    vRecv << second;
+    BOOST_CHECK(CGrapheneBlock::HandleMessage(vRecv, &node, 0, NetMsgType::GRAPHENEBLOCK, 0));
+    BOOST_CHECK_MESSAGE(thinrelay.GetBlockToReconstruct(&node, hash) == pblock && pblock->grapheneblock == first,
+        "the graphene block being rebuilt was replaced by a second one for the same block");
+
+    thinrelay.ClearAllBlockData(&node, hash);
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+}
+
+// A request for the transactions of a block whose graphene data is no longer kept is answered with the block
+// itself.
+BOOST_FIXTURE_TEST_CASE(graphene_transactions_of_a_block_no_longer_kept_are_answered_with_the_block,
+    RegtestRequestSetup)
+{
+    node.negotiatedGrapheneVersion = 4;
+
+    // A block the node holds, with no graphene data kept for the peer
+    CKey key;
+    key.MakeNewKey(true);
+    CBlockRef block = BlockAssembler(Params()).CreateNewBlock(p2pkh(key.GetPubKey().GetID()))->block;
+    block->nonce.resize(3);
+    BOOST_REQUIRE(MineBlock(*block, 1 << 23, Params().GetConsensus()));
+    CValidationState state;
+    BOOST_REQUIRE(ProcessSummaryBlock(state, Params(), nullptr, block, true, nullptr, SINGLE_THREADED));
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == block->GetHash());
+    BOOST_REQUIRE(thinrelay.GetSentGrapheneBlocks(node.GetId(), block->GetHash()) == nullptr);
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+
+    std::set<uint64_t> setShortIds = {1};
+    CRequestGrapheneBlockTx request(block->GetHash(), setShortIds);
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << request;
+    BOOST_REQUIRE(CRequestGrapheneBlockTx::HandleMessage(ss, &node));
+
+    bool fBlockSent = false;
+    for (auto *queue : {&node.vSendMsg, &node.vLowPrioritySendMsg})
+    {
+        for (std::string msg = NetMessage(*queue); msg != "none"; msg = NetMessage(*queue))
+            fBlockSent = fBlockSent || (msg == NetMsgType::BLOCK);
+    }
+    BOOST_CHECK_MESSAGE(fBlockSent, "transaction request for a block whose graphene data is no longer kept was not "
+                                    "answered with the block");
+
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+}
+
+// A receiver resolves a graphene block's short ids against its pools when the block arrives, and asks the
+// sender for the transactions it does not have. A transaction found on arrival can leave the pools before
+// the reply, when another block connects, and the block is still rebuilt.
+BOOST_FIXTURE_TEST_CASE(graphene_block_is_rebuilt_after_a_resolved_transaction_leaves_the_pools, RegtestRequestSetup)
+{
+    node.negotiatedGrapheneVersion = 4;
+
+    // A block of a coinbase and two more transactions in canonical order: one the receiver holds on arrival and
+    // one it has to ask for
+    CKey key;
+    key.MakeNewKey(true);
+    CBlock block = *BlockAssembler(Params()).CreateNewBlock(p2pkh(key.GetPubKey().GetID()))->block;
+    std::vector<CTransactionRef> vTxs;
+    for (uint32_t i = 1; i <= 2; i++)
+    {
+        CMutableTransaction tx;
+        tx.vin.push_back(CTxIn());
+        tx.nLockTime = i;
+        vTxs.push_back(MakeTransactionRef(tx));
+    }
+    std::sort(vTxs.begin(), vTxs.end(),
+        [](const CTransactionRef &a, const CTransactionRef &b) { return a->GetId() < b->GetId(); });
+    block.vtx.insert(block.vtx.end(), vTxs.begin(), vTxs.end());
+    block.UpdateHeader();
+    const CTransactionRef held = block.vtx[1];
+    const CTransactionRef asked = block.vtx[2];
+    const uint256 hash = block.GetHash();
+
+    // The graphene block as it arrives
+    BOOST_REQUIRE(thinrelay.AddBlockInFlight(&node, hash, NetMsgType::GRAPHENEBLOCK));
+    std::shared_ptr<CBlockThinRelay> pblock = thinrelay.SetBlockToReconstruct(&node, hash);
+    *((CBlockHeader *)(pblock.get())) = block.GetBlockHeader();
+    pblock->grapheneblock = std::make_shared<CGrapheneBlock>(
+        std::make_shared<const CBlock>(block), 5, 6, node.negotiatedGrapheneVersion, NegotiateFastFilterSupport(&node));
+    std::shared_ptr<CGrapheneBlock> grapheneBlock = pblock->grapheneblock;
+
+    // Its short ids are resolved against the coinbase it carries and the one transaction held, leaving one to ask
+    // for
+    std::map<uint64_t, CTransactionRef> mapHeld;
+    std::vector<uint64_t> vShortIds;
+    for (const CTransactionRef &tx : block.vtx)
+    {
+        vShortIds.push_back(grapheneBlock->pGrapheneSet->GetShortID(tx->GetId()));
+        if (tx != asked)
+            mapHeld[vShortIds.back()] = tx;
+    }
+    std::set<uint64_t> setAsked =
+        grapheneBlock->UpdateResolvedTxsAndIdentifyMissing(mapHeld, vShortIds, node.negotiatedGrapheneVersion);
+    BOOST_REQUIRE(setAsked.size() == size_t(1));
+    grapheneBlock->nWaitingFor = setAsked.size();
+
+    // The held transaction is in no pool when the reply arrives
+    BOOST_REQUIRE(mempool.get(held->GetId()) == nullptr);
+    std::vector<CTransaction> vAsked = {*asked};
+    CGrapheneBlockTx reply(hash, vAsked);
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << reply;
+    BOOST_CHECK_MESSAGE(CGrapheneBlockTx::HandleMessage(ss, &node),
+        "graphene block was not rebuilt after a resolved transaction left the pools");
+
+    // The rebuilt block is handed to validation, which holds a node reference until it is done
+    PV->WaitForAllValidationThreadsToStop();
+    while (node.GetRefCount() != 0)
+        MilliSleep(10);
+
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
+}
+
+// A sender keeps the graphene data of the last few blocks it sent a peer. A recovery request for a block
+// whose graphene data is no longer kept is answered with the block itself.
+BOOST_FIXTURE_TEST_CASE(graphene_recovery_for_a_block_no_longer_kept_is_answered_with_the_block, RegtestRequestSetup)
+{
+    node.negotiatedGrapheneVersion = 4;
+
+    // A block the node holds, with no graphene data kept for the peer
+    CKey key;
+    key.MakeNewKey(true);
+    CBlockRef block = BlockAssembler(Params()).CreateNewBlock(p2pkh(key.GetPubKey().GetID()))->block;
+    block->nonce.resize(3);
+    BOOST_REQUIRE(MineBlock(*block, 1 << 23, Params().GetConsensus()));
+    CValidationState state;
+    BOOST_REQUIRE(ProcessSummaryBlock(state, Params(), nullptr, block, true, nullptr, SINGLE_THREADED));
+    BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == block->GetHash());
+    BOOST_REQUIRE(thinrelay.GetSentGrapheneBlocks(node.GetId(), block->GetHash()) == nullptr);
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+
+    CRequestGrapheneReceiverRecover request;
+    request.pReceiverFilter = std::make_shared<CVariableFastFilter>(1, 0.1);
+    request.nSenderFilterPositives = 1;
+    request.blockhash = block->GetHash();
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << request;
+    HandleGrapheneBlockRecoveryRequest(ss, &node, 0, Params());
+
+    bool fBlockSent = false;
+    for (auto *queue : {&node.vSendMsg, &node.vLowPrioritySendMsg})
+    {
+        for (std::string msg = NetMessage(*queue); msg != "none"; msg = NetMessage(*queue))
+            fBlockSent = fBlockSent || (msg == NetMsgType::BLOCK);
+    }
+    BOOST_CHECK_MESSAGE(fBlockSent,
+        "recovery request for a block whose graphene data is no longer kept was not answered with the block");
+
+    node.vSendMsg.clear();
+    node.vLowPrioritySendMsg.clear();
+    ClearPrioritySendReferences(node);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

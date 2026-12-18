@@ -8,6 +8,7 @@
 #include "net.h"
 #include "utiltime.h"
 
+#include <deque>
 #include <set>
 #include <stdint.h>
 
@@ -31,7 +32,6 @@ struct CThinTypeBlockInFlight
         return (a.hash < b.hash);
     }
 };
-
 
 class ThinTypeRelay
 {
@@ -66,8 +66,13 @@ private:
     std::atomic<int32_t> nGraphenePeers{0};
     std::atomic<int32_t> nCompactBlockPeers{0};
 
-    // blocks still in flight sent by the sender.
-    std::map<NodeId, std::shared_ptr<CGrapheneBlock> > mapGrapheneSentBlocks GUARDED_BY(cs_graphene_sender);
+    // The most recent graphene blocks sent to each peer, oldest first, kept to answer a request for recovery or
+    // for missing transactions. A peer can be sent several blocks before it asks about the first.
+    std::map<NodeId, std::deque<std::shared_ptr<CGrapheneBlock> > > mapGrapheneSentBlocks GUARDED_BY(
+        cs_graphene_sender);
+    // The number of sent graphene blocks kept for each peer
+    size_t MaxGrapheneSentBlocks() const;
+    uint64_t MaxGrapheneSentBlockBytes() const;
 
 public:
     void AddPeers(CNode *pfrom);
@@ -87,7 +92,9 @@ public:
     void ClearBlockInFlight(NodeId id, const uint256 &hash);
     void ClearAllBlocksInFlight(NodeId id);
     void SetSentGrapheneBlocks(NodeId id, CGrapheneBlock &grapheneBlock);
-    std::shared_ptr<CGrapheneBlock> GetSentGrapheneBlocks(NodeId id);
+    std::shared_ptr<CGrapheneBlock> GetSentGrapheneBlocks(NodeId id, const uint256 &hash);
+    // The bytes of sent graphene blocks kept for a peer
+    uint64_t GetSentGrapheneBlockBytes(NodeId id);
     void ClearSentGrapheneBlocks(NodeId id);
     void RequestBlock(CNode *pfrom, const uint256 &hash);
 

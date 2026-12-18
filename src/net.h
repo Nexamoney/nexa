@@ -528,11 +528,6 @@ public:
     /** Max xthin bloom filter size (in bytes) that our peer will accept */
     std::atomic<uint32_t> nXthinBloomfilterSize;
 
-    // Graphene blocks
-    /** Stores the grapheneblock salt to be used for this peer */
-    std::atomic<uint64_t> gr_shorttxidk0;
-    std::atomic<uint64_t> gr_shorttxidk1;
-
     // Compact Blocks
     /** Stores the compactblock salt to be used for this peer */
     std::atomic<uint64_t> shorttxidk0;
