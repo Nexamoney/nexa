@@ -2123,7 +2123,9 @@ void CTailstormForest::_CheckForReorg()
             auto pindexSummaryRoot = grove->tree->pindexSummaryRoot;
             {
                 READLOCK(cs_mapBlockIndex);
-                if (!pindexSummaryRoot || !pindexSummaryRoot->IsLinked())
+                // Invalidation leaves the summary linked so it can be reconsidered.
+                if (!pindexSummaryRoot || !pindexSummaryRoot->IsLinked() ||
+                    (pindexSummaryRoot->nStatus & BLOCK_FAILED_MASK))
                     continue;
             }
 
@@ -2190,7 +2192,8 @@ void CTailstormForest::_CheckForReorg()
                 // Make sure we have the block data as well as all previous blocks
                 // in this blocks chain.
                 READLOCK(cs_mapBlockIndex);
-                if (!pindexSummaryRoot || !pindexSummaryRoot->IsLinked())
+                if (!pindexSummaryRoot || !pindexSummaryRoot->IsLinked() ||
+                    (pindexSummaryRoot->nStatus & BLOCK_FAILED_MASK))
                     continue;
             }
 
